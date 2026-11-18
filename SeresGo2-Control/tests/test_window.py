@@ -1,0 +1,198 @@
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from qtpy import QtCore as C
+from qtpy import QtGui as G
+from qtpy import QtWidgets as W
+
+import start
+from motion_control import PRESETS, ScenarioStore
+
+
+class WindowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = W.QApplication.instance() or W.QApplication([])
+        cls.app.setQuitOnLastWindowClosed(False)
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "scenarios.json"
+        self.now = 1.0
+        clock = patch("start.monotonic", side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.window = self.open_window()
+
+    def open_window(self, legacy=None):
+        window = start.MainWindow(self.path, legacy=legacy)
+        window.session.timer.stop()
+        window.show()
+        self.app.processEvents()
+        self.addCleanup(self.dispose, window)
+        return window
+
+    def dispose(self, window):
+        window.deleteLater()
+        C.QCoreApplication.sendPostedEvents(None, C.QEvent.DeferredDelete)
+
+    def tick(self, elapsed):
+        self.now += elapsed
+        self.window.session.tick()
+
+    def walk(self):
+        self.window.navigator["robot"].click()
+        self.window.manual.choice_buttons["walk"].click()
+        self.window.manual.send.click()
+        self.tick(0.4)
+        self.assertEqual(self.window.footer_phase.text(), "手动运行中")
+
+    def test_disconnect_during_manual_walk_blocks_motion_until_stop_ack(self):
+        self.walk()
+        self.window.connect_btn.click()
+        self.assertEqual(self.window.footer_phase.text(), "停止未确认")
+        with patch("start.ask", return_value=False) as confirm_exit:
+            self.assertFalse(self.window.close())
+            confirm_exit.assert_called_once()
+        self.window.connect_btn.click()
+        self.assertFalse(self.window.manual.send.isEnabled())
+        self.assertFalse(self.window.tests.run.isEnabled())
+        self.assertEqual(self.window.stop_btn.text(), "重试停止")
+        self.window.stop_btn.click()
+        self.assertFalse(self.window.manual.send.isEnabled())
+        self.tick(0.3)
+        self.assertEqual(self.window.footer_phase.text(), "已停止")
+        self.assertTrue(self.window.manual.send.isEnabled())
+
+    def test_close_during_motion_waits_for_confirmed_stop(self):
+        self.walk()
+        self.assertFalse(self.window.close())
+        self.assertTrue(self.window.isVisible())
+        self.tick(0.3)
+        self.app.processEvents()
+        self.assertFalse(self.window.isVisible())
+
+    def test_timed_manual_turn_stops_after_duration(self):
+        self.window.navigator["robot"].click()
+        manual = self.window.manual
+        manual.choice_buttons["custom"].click()
+        manual.gait.setCurrentIndex(manual.gait.findData("turn"))
+        manual.duration.setValue(5)
+        manual.send.click()
+        self.assertEqual(self.window.session.runner.phase, "waiting")
+        self.tick(0.4)
+        self.assertEqual(self.window.session.runner.state.gait, "turn")
+        self.assertEqual(self.window.session.runner.phase, "running")
+        self.tick(4.9)
+        self.assertEqual(self.window.session.runner.phase, "running")
+        self.tick(0.2)
+        self.assertEqual(self.window.session.runner.phase, "stopping")
+        self.tick(0.3)
+        self.assertEqual(self.window.session.runner.phase, "done")
+
+    def test_urdf_views_render_and_share_moving_feedback(self):
+        self.walk()
+        manual, overview = self.window.manual.robot, self.window.overview.robot
+        self.assertIsNotNone(manual.model, manual.toolTip())
+        self.assertIs(manual.model, overview.model)
+        self.assertIs(manual.state, overview.state)
+        self.assertTrue(manual.timer.isActive())
+        self.assertFalse(overview.timer.isActive())
+        first = manual.grab().toImage()
+        self.tick(0.23)
+        second = manual.grab().toImage()
+        self.assertNotEqual(first, second)
+        self.window.navigator["overview"].click()
+        self.assertTrue(overview.timer.isActive())
+        self.assertFalse(manual.timer.isActive())
+        self.window.connect_btn.click()
+        self.assertIsNone(overview.state)
+        self.assertEqual(overview.last_state.mode, "walk")
+        self.assertFalse(overview.timer.isActive())
+
+    def test_mouse_orbit_roll_zoom_and_reset(self):
+        view = self.window.overview.robot
+        original = (view.azimuth, view.elevation, view.roll, view.zoom)
+
+        def mouse(event_type, x, y, button, buttons):
+            position = C.QPointF(x, y)
+            screen = C.QPointF(view.mapToGlobal(position.toPoint()))
+            event = G.QMouseEvent(event_type, position, screen, button, buttons, C.Qt.NoModifier)
+            self.app.sendEvent(view, event)
+
+        for button in (C.Qt.LeftButton, C.Qt.RightButton):
+            mouse(C.QEvent.MouseButtonPress, 200, 125, button, button)
+            mouse(C.QEvent.MouseMove, 260, 160, C.Qt.NoButton, button)
+            mouse(C.QEvent.MouseButtonRelease, 260, 160, button, C.Qt.NoButton)
+        self.assertNotEqual((view.azimuth, view.elevation), original[:2])
+        self.assertNotEqual(view.roll, original[2])
+
+        position = C.QPointF(200, 125)
+        screen = C.QPointF(view.mapToGlobal(position.toPoint()))
+        wheel = G.QWheelEvent(position, screen, C.QPoint(), C.QPoint(0, 120), C.Qt.NoButton,
+                              C.Qt.NoModifier, C.Qt.NoScrollPhase, False)
+        self.app.sendEvent(view, wheel)
+        self.assertGreater(view.zoom, original[3])
+        mouse(C.QEvent.MouseButtonDblClick, 200, 125, C.Qt.LeftButton, C.Qt.LeftButton)
+        self.assertEqual((view.azimuth, view.elevation, view.roll, view.zoom), original)
+
+    def test_preset_edit_save_reload_and_delete(self):
+        self.window.navigator["tests"].click()
+        page = self.window.tests
+        page.name.clear()
+        self.assertFalse(page.save.isEnabled())
+        self.assertFalse(page.run.isEnabled())
+        page.name.setText("回归用例")
+        page.repeat.setValue(2)
+        page.table.selectRow(0)
+        page.down.click()
+        page.save.click()
+        self.assertTrue(self.path.is_file())
+
+        reopened = self.open_window().tests
+        reopened.load_saved.click()
+        self.assertEqual(reopened.name.text(), "回归用例")
+        self.assertEqual(reopened.repeat.value(), 2)
+        self.assertEqual(reopened.table.cellWidget(0, 1).currentData(), "walk")
+        with patch("pages.ask", return_value=True):
+            reopened.delete_saved.click()
+        self.assertEqual(self.open_window().tests.saved.count(), 0)
+
+    def test_invalid_file_disables_writes(self):
+        self.path.write_text("{broken", encoding="utf-8")
+        page = self.open_window().tests
+        self.assertTrue(page.store_error)
+        self.assertFalse(page.save.isEnabled())
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "{broken")
+
+    def test_saving_legacy_case_migrates_to_current_path(self):
+        legacy = self.path.with_name("legacy.json")
+        ScenarioStore(legacy).save(PRESETS[0])
+        original = legacy.read_bytes()
+        page = self.open_window(legacy=legacy).tests
+        page.load_saved.click()
+        page.name.setText("旧用例迁移")
+        page.save.click()
+        self.assertEqual(legacy.read_bytes(), original)
+        self.assertEqual(self.open_window().tests.saved.currentText(), "旧用例迁移")
+
+    def test_theme_and_layout_scale_round_trip(self):
+        self.window.resize(1430, 880)
+        self.app.processEvents()
+        self.assertEqual(self.window._ui_scale, 1)
+        row_height = self.window.tests.table.rowHeight(0)
+        self.window.theme_button.click()
+        self.assertEqual(self.window._theme_name, "light")
+        self.window.resize(2145, 1320)
+        self.app.processEvents()
+        fit = min(self.window.width() / 1430, self.window.height() / 880)
+        expected_scale = max(1, round(fit * 20) / 20)
+        self.assertEqual(self.window._ui_scale, expected_scale)
+        self.assertEqual(self.window.tests.table.rowHeight(0), round(row_height * expected_scale))
+        self.window.resize(1430, 880)
+        self.app.processEvents()
+        self.assertEqual(self.window._ui_scale, 1)
+        self.assertEqual(self.window.tests.table.rowHeight(0), row_height)

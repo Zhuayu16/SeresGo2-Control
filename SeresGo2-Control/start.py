@@ -1,0 +1,620 @@
+"""Desktop entry point for the SERES Go2 control application."""
+
+import sqlite3
+import sys
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+from time import monotonic
+
+from qtpy import QtCore as C
+from qtpy import QtGui as G
+from qtpy import QtWidgets as W
+
+from appearance import (
+    PALETTES,
+    LayoutScale,
+    PanelSplit,
+    action,
+    card,
+    controls,
+    icon,
+    line,
+    recolor,
+    text,
+    theme,
+)
+from diagnostics import DevicesPage, TelemetryPage
+from journal import Journal, LogPage
+from motion_control import GAITS, MODES, Runner, ScenarioStore, SimulatedTransport
+from pages import ManualPage, Overview, TestsPage, ask, warn
+from sdk_transport import SDKTransport
+
+PAGES = {
+    "overview": "设备总览", "telemetry": "实时遥测", "robot": "机器狗控制",
+    "tests": "测试管理", "devices": "设备连接", "logs": "运行日志",
+}
+PHASES = {
+    "ready": "就绪", "waiting": "等待工况反馈", "running": "用例执行中", "stopping": "等待停止反馈",
+    "switched": "工况已确认", "done": "用例已完成", "cancelled": "已停止", "failed": "执行异常",
+}
+
+
+def phase_label(runner):
+    if runner.manual_motion:
+        return "手动运行中"
+    if runner.phase == "failed" and runner.stop_unconfirmed:
+        return "停止未确认"
+    return PHASES[runner.phase]
+
+
+class ControlSession(C.QObject):
+    updated = C.Signal()
+    event_added = C.Signal(str, str, str)
+
+    def __init__(self, transport, parent=None, journal=None):
+        super().__init__(parent)
+        self.transport = transport
+        self.runner = Runner(transport)
+        self.journal = journal
+        self.journal_error = ""
+        self._link_status = None
+        self.now = monotonic()
+        self.samples = deque(maxlen=156)
+        self.next_sample = self.now
+        self.timer = C.QTimer(self)
+        self.timer.setInterval(100)
+        self.timer.timeout.connect(self.tick)
+
+    @property
+    def state(self):
+        state = self.runner.state
+        return state if state is not None and 0 <= self.now - state.received_at <= Runner.SIGNAL_TIMEOUT else None
+
+    def can_start(self):
+        return self.runner.can_start(self.now)
+
+    def can_switch(self):
+        return self.runner.can_switch(self.now)
+
+    def tick(self):
+        self.now = monotonic()
+        self.runner.tick(self.now)
+        state = self.state
+        if isinstance(self.transport, SDKTransport):
+            low = bool(self.transport.low_snapshot(self.now)[1])
+            status = (state is not None, low, state.fault if state else "")
+            if status != self._link_status:
+                self._link_status = status
+                fault = f"，{status[2]}" if status[2] else ""
+                self.record("异常" if fault else "通信",
+                            f"运动 DDS {'在线' if state else '离线'} · 低层 DDS {'在线' if low else '离线'}{fault}")
+            for category, detail in self.transport.events():
+                self.record(category, detail)
+        if self.now >= self.next_sample:
+            self.samples.append((self.now, None if state is None else state.speed))
+            self.next_sample = self.now + 0.19
+        for category, detail in self.runner.events:
+            self.record(category, detail)
+        self.runner.events.clear()
+        self.updated.emit()
+
+    def switch_mode(self, step):
+        self.runner.switch(step, monotonic())
+        self.tick()
+
+    def start_case(self, case):
+        self.runner.start(case, monotonic())
+        self.tick()
+
+    def stop(self):
+        self.runner.cancel(monotonic())
+        self.tick()
+
+    def select_sdk(self, argv, control):
+        self._check_switch(argv if control else None)
+        self.select_transport(SDKTransport(argv, control))
+
+    def _check_switch(self, argv=None):
+        runner = self.runner
+        if runner.active or runner.manual_motion:
+            raise ValueError("请先停止当前运行。")
+        if runner.stop_unconfirmed:
+            if not isinstance(self.transport, SDKTransport) or argv != self.transport.argv:
+                raise ValueError("停止状态未确认。请使用相同的真机控制设置重连后重试停止。")
+        elif self.state and not self.state.stopped and getattr(self.transport, "enabled", True):
+            raise ValueError("请先停止当前设备。")
+
+    def select_transport(self, transport):
+        try:
+            self._check_switch(transport.argv if isinstance(transport, SDKTransport) and transport.control else None)
+        except ValueError:
+            if isinstance(transport, SDKTransport):
+                transport.close()
+            raise
+        if isinstance(self.transport, SDKTransport):
+            self.transport.close()
+        self.transport = transport
+        if self.runner.stop_unconfirmed:
+            self.runner.transport = transport
+            self.runner.state = None
+        else:
+            self.runner = Runner(transport)
+        self.samples.clear()
+        self._link_status = None
+        self.record("通信", f"切换数据源 · {transport.label}")
+        self.tick()
+
+    def toggle_simulator(self):
+        self.transport.connected = not self.transport.connected
+        self.record("通信", "模拟设备已连接" if self.transport.connected else "模拟设备已断开")
+        self.tick()
+
+    def record(self, category, detail, source=None):
+        stamp = datetime.now(timezone.utc).astimezone()
+        if self.journal is not None and not self.journal_error:
+            try:
+                self.journal.append(stamp.isoformat(timespec="milliseconds"), source or self.transport.label, category, detail)
+            except sqlite3.Error as exc:
+                self.journal_error = f"日志写入失败：{exc}"
+                self.event_added.emit(stamp.strftime("%H:%M:%S"), "异常", self.journal_error)
+        self.event_added.emit(stamp.strftime("%H:%M:%S"), category, detail)
+
+
+class Inspector(W.QWidget):
+    def __init__(self):
+        super().__init__()
+        self._ui_scale = 1
+        self.setMinimumWidth(282)
+        self.setMaximumWidth(650)
+        root = W.QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(11)
+
+        status, layout = card()
+        status.setObjectName("deviceFeedback")
+        self.badge = text("等待反馈", "bad")
+        layout.addLayout(controls(text("设备反馈", "section"), None, self.badge))
+        self.speed = text("—", "readout")
+        layout.addWidget(text("实时速度  m/s", "small"))
+        layout.addWidget(self.speed)
+        layout.addWidget(line())
+        grid = W.QGridLayout()
+        grid.setHorizontalSpacing(11)
+        grid.setVerticalSpacing(6)
+        self.signals = {}
+        for i, (key, name) in enumerate((("mode", "运动模式"), ("motion", "运动状态"),
+                                         ("position", "位置 X/Y/Z · m"), ("attitude", "姿态 R/P/Y · °"))):
+            grid.addWidget(text(name, "muted"), i, 0)
+            readout = text("—")
+            readout.setAlignment(C.Qt.AlignRight | C.Qt.AlignVCenter)
+            self.signals[key] = readout
+            grid.addWidget(readout, i, 1)
+        grid.setColumnStretch(1, 1)
+        layout.addLayout(grid)
+        root.addWidget(status)
+
+        execution, layout = card()
+        layout.addWidget(text("运行状态", "section"))
+        self.phase = text("就绪", "accent")
+        self.stage = text("尚未运行用例", "small")
+        layout.addLayout(controls(self.phase, None, self.stage))
+        self.progress = W.QProgressBar()
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(7)
+        self.progress.setAccessibleName("用例执行进度")
+        layout.addWidget(self.progress)
+        self.message = text("等待指令", "muted")
+        self.message.setWordWrap(True)
+        self.message.setMinimumHeight(32)
+        self.message.setMaximumHeight(49)
+        layout.addWidget(self.message)
+        root.addWidget(execution)
+
+        log, layout = card()
+        self.log = W.QListWidget()
+        self.log.setMinimumHeight(110)
+        self.log.setWordWrap(True)
+        self.log.setAccessibleName("操作与设备反馈记录")
+        layout.addLayout(controls(text("执行记录", "section")))
+        layout.addWidget(self.log, 1)
+        root.addWidget(log, 1)
+
+    def record(self, stamp, category, detail):
+        if self.log.count() >= 250:
+            self.log.takeItem(0)
+        item = W.QListWidgetItem()
+        item.setData(C.Qt.AccessibleTextRole, f"{stamp} {category} {detail}")
+        item.setToolTip(detail)
+        entry, layout = card("record", spacing=2, margins=(8, 6, 8, 6))
+        layout.addWidget(text(f"{stamp}   {category}", "small"))
+        message = text(detail)
+        message.setWordWrap(True)
+        layout.addWidget(message)
+        entry.setAttribute(C.Qt.WA_TransparentForMouseEvents)
+        self.log.addItem(item)
+        self.log.setItemWidget(item, entry)
+        self._fit_record(item, entry)
+        self.log.scrollToBottom()
+
+    def _fit_record(self, item, entry):
+        layout = entry.layout()
+        factor = self._ui_scale
+        layout.setContentsMargins(round(8 * factor), round(6 * factor), round(8 * factor), round(6 * factor))
+        layout.setSpacing(round(2 * factor))
+        height = layout.totalHeightForWidth(max(1, self.log.viewport().width() - round(8 * factor)))
+        item.setSizeHint(C.QSize(0, max(round(48 * factor), height)))
+
+    def _fit_records(self):
+        for index in range(self.log.count()):
+            item = self.log.item(index)
+            self._fit_record(item, self.log.itemWidget(item))
+
+    def set_ui_scale(self, factor):
+        self._ui_scale = factor
+        self._fit_records()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.oldSize().width() != event.size().width():
+            self._fit_records()
+
+    def update_device(self, state, runner, now):
+        ok = state is not None and not state.fault
+        self.badge.setText("反馈正常" if ok else "设备故障" if state else "已离线")
+        recolor(self.badge, "good" if ok else "bad")
+        if state is None:
+            values = dict.fromkeys(self.signals, "—")
+        else:
+            values = {
+                "mode": MODES.get(state.mode, state.mode),
+                "motion": GAITS.get(state.gait, state.motion) if state.mode == "walk" else state.motion,
+                "position": " / ".join(f"{v:.2f}" for v in state.position),
+                "attitude": " / ".join(f"{v:.1f}" for v in state.attitude),
+            }
+        self.speed.setText(f"{state.speed:.2f}" if state else "—")
+        for key, field in self.signals.items():
+            field.setText(values[key])
+        self.phase.setText(phase_label(runner))
+        self.stage.setText(f"{runner.completed} / {runner.total} 步" if runner.total else "尚未运行")
+        self.progress.setRange(0, 100)
+        self.progress.setValue(runner.progress(now))
+        message = "等待指令" if runner.phase == "ready" else runner.message
+        self.message.setText(message)
+        self.message.setToolTip(message)
+
+
+class MainWindow(W.QMainWindow):
+    DESIGN_WIDTH = 1430
+    DESIGN_HEIGHT = 880
+
+    def __init__(self, store_path, transport=None, legacy=None):
+        super().__init__()
+        self.setWindowTitle("赛力斯 Go2 · 四足机器狗能量管理平台")
+        self.resize(self.DESIGN_WIDTH, self.DESIGN_HEIGHT)
+        self.setMinimumSize(1020, 680)
+        self._leave = False
+        self._close_dialog_open = False
+        self._theme_name = "dark"
+        self._active_page = None
+        self._ui_scale = 1
+        journal = None
+        journal_error = ""
+        try:
+            journal = Journal(store_path.parent / "events.sqlite3")
+        except sqlite3.Error as exc:
+            journal_error = f"本地日志不可用：{exc}"
+        self.session = ControlSession(transport if transport is not None else SimulatedTransport(), self, journal)
+        store = ScenarioStore(store_path)
+        store_error = ""
+        try:
+            source = ScenarioStore(legacy) if legacy and legacy.is_file() and not store_path.exists() else store
+            source.load()
+            store.items = dict(source.items)
+        except (ValueError, OSError) as exc:
+            store_error = str(exc)
+        self.overview = Overview(self.go_to)
+        self.manual = ManualPage(self.session, self.go_to)
+        self.tests = TestsPage(self.session, store, store_error)
+        self.inspector = Inspector()
+        self.telemetry = TelemetryPage()
+        self.devices = DevicesPage(self.session)
+        self.logs = LogPage(journal, journal_error)
+        self._log_dirty = True
+        self.pages = {"overview": self.overview, "telemetry": self.telemetry, "robot": self.manual,
+                      "tests": self.tests, "devices": self.devices, "logs": self.logs}
+        self.stack = W.QStackedWidget()
+        self.stack.setMinimumWidth(482)
+        for page in self.pages.values():
+            self.stack.addWidget(self._scroll_page(page))
+        self._build_layout()
+        self._layout_scale = LayoutScale(self.centralWidget())
+        self._resize_workspace()
+        self._set_theme("dark")
+        self.go_to("overview")
+        self.session.event_added.connect(self.inspector.record)
+        self.session.event_added.connect(self._mark_logs_dirty)
+        self.session.updated.connect(self._refresh)
+        self.session.record("系统", f"{self.session.transport.label}已就绪")
+        self.session.tick()
+        self.session.timer.start()
+
+    def _scroll_page(self, page):
+        body = W.QWidget()
+        body.setObjectName("scrollBody")
+        body.setMinimumWidth(457)
+        layout = W.QVBoxLayout(body)
+        layout.setContentsMargins(0, 0, 4, 0)
+        layout.addWidget(page)
+        scroll = W.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(body)
+        return scroll
+
+    def _build_layout(self):
+        shell = W.QWidget()
+        shell.setObjectName("content")
+        top = W.QVBoxLayout(shell)
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(0)
+        self.toolbar = self._toolbar()
+        top.addWidget(self.toolbar)
+        workspace = W.QHBoxLayout()
+        workspace.setSpacing(0)
+        self.sidebar = self._navigation()
+        workspace.addWidget(self.sidebar)
+        center = W.QHBoxLayout()
+        center.setContentsMargins(15, 13, 13, 13)
+        center.setSpacing(0)
+        self.work_area = PanelSplit(
+            C.Qt.Horizontal, self._workspace_split,
+            "调整右侧反馈区宽度",
+        )
+        self.work_area.addWidget(self.stack)
+        self.work_area.addWidget(self.inspector)
+        center.addWidget(self.work_area, 1)
+        workspace.addLayout(center, 1)
+        top.addLayout(workspace, 1)
+        self.footer = self._footer()
+        top.addWidget(self.footer)
+        self.setCentralWidget(shell)
+
+    def _workspace_split(self, width):
+        return width - max(round(282 * self._ui_scale), min(round(510 * self._ui_scale), round(width * 0.25)))
+
+    def _resize_workspace(self):
+        fit = min(self.width() / self.DESIGN_WIDTH, self.height() / self.DESIGN_HEIGHT)
+        factor = max(1, round(fit * 20) / 20)
+        if factor != self._ui_scale:
+            self._ui_scale = factor
+            self._layout_scale.apply(factor)
+            self.work_area.set_ui_scale(factor)
+            self.overview.panels.set_ui_scale(factor)
+            self.overview.plot.set_ui_scale(factor)
+            self.tests.set_ui_scale(factor)
+            self._set_theme(self._theme_name)
+            self.inspector.set_ui_scale(factor)
+        self.sidebar.setFixedWidth(max(156, min(round(172 * factor), round(self.width() * 0.12))))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "_layout_scale"):
+            self._resize_workspace()
+
+    def _toolbar(self):
+        bar = W.QFrame()
+        bar.setObjectName("top")
+        layout = W.QHBoxLayout(bar)
+        layout.setContentsMargins(14, 7, 13, 7)
+        layout.setSpacing(10)
+        bar.setFixedHeight(58)
+        self.brand_mark = text()
+        self.brand_mark.setObjectName("seresLogo")
+        self.brand_mark.setAlignment(C.Qt.AlignCenter)
+        self.brand_mark.setFixedSize(101, 35)
+        self.brand = G.QIcon(str(Path(__file__).resolve().parent / "assets" / "seres-logo.png"))
+        self.setWindowIcon(self.brand)
+        layout.addWidget(self.brand_mark)
+        title = W.QVBoxLayout()
+        title.setSpacing(0)
+        title.addWidget(text("四足机器狗测试控制台", "brand"))
+        title.addWidget(text("GO2  /  测试与采集", "small"))
+        layout.addLayout(title)
+        layout.addSpacing(12)
+        self.path = text("设备总览", "muted")
+        layout.addWidget(self.path)
+        layout.addStretch(1)
+        self.device_kind = text(self.session.transport.label, "muted")
+        layout.addWidget(self.device_kind)
+        self.connect_btn = action("断开模拟连接", self._connection_action)
+        layout.addWidget(self.connect_btn)
+        self.theme_button = action("切换浅色", self._toggle_theme)
+        layout.addWidget(self.theme_button)
+        self.stop_btn = action("停止运行", self.session.stop, "stop")
+        layout.addWidget(self.stop_btn)
+        return bar
+
+    def _navigation(self):
+        side = W.QFrame()
+        side.setObjectName("side")
+        layout = W.QVBoxLayout(side)
+        layout.setContentsMargins(11, 17, 11, 11)
+        layout.setSpacing(8)
+        layout.addWidget(text("工作区", "small"))
+        self.navigator = {}
+        self.navigation_group = W.QButtonGroup(self)
+        for key, title in PAGES.items():
+            item = action(title, lambda _, page=key: self.go_to(page), "nav")
+            item.setCheckable(True)
+            item.setMinimumHeight(36)
+            layout.addWidget(item)
+            self.navigation_group.addButton(item)
+            self.navigator[key] = item
+        layout.addSpacing(7)
+        layout.addWidget(line())
+        layout.addWidget(text("设备", "small"))
+        device, box = card("inset", spacing=2, margins=(8, 6, 8, 7))
+        box.addWidget(text("Unitree Go2", "section"))
+        self.device_state = text("等待反馈", "small")
+        box.addWidget(self.device_state)
+        layout.addWidget(device)
+        layout.addStretch(1)
+        return side
+
+    def _footer(self):
+        bar = W.QFrame()
+        bar.setObjectName("foot")
+        bar.setFixedHeight(30)
+        layout = W.QHBoxLayout(bar)
+        layout.setContentsMargins(14, 0, 14, 0)
+        self.footer_link = text("等待设备反馈", "small")
+        self.footer_phase = text("就绪", "small")
+        layout.addWidget(self.footer_link)
+        layout.addStretch(1)
+        layout.addWidget(self.footer_phase)
+        return bar
+
+    def _set_theme(self, name):
+        self._theme_name = name
+        colors = PALETTES[name]
+        self.setStyleSheet(theme(colors, self._ui_scale))
+        self.overview.apply_colors(colors)
+        self.manual.robot.set_colors(colors)
+        self.work_area.set_handle_colors(colors)
+        self.overview.panels.set_handle_colors(colors)
+        self.brand_mark.setPixmap(self.brand.pixmap(round(88 * self._ui_scale), round(28 * self._ui_scale)))
+        self._update_nav_icons()
+        self.theme_button.setText("切换浅色" if name == "dark" else "切换深色")
+        theme_size = round(17 * self._ui_scale)
+        self.theme_button.setIconSize(C.QSize(theme_size, theme_size))
+        self.theme_button.setIcon(icon("sun" if name == "dark" else "moon", colors["muted"], theme_size))
+
+    def _update_nav_icons(self):
+        colors = PALETTES[self._theme_name]
+        size = round(19 * self._ui_scale)
+        for key, item in self.navigator.items():
+            item.setIconSize(C.QSize(size, size))
+            item.setIcon(icon(key, colors["bright"] if key == self._active_page else colors["muted"], size))
+
+    def _connection_action(self):
+        if isinstance(self.session.transport, SimulatedTransport):
+            self.session.toggle_simulator()
+        else:
+            self.go_to("devices")
+
+    def _mark_logs_dirty(self, *_):
+        self._log_dirty = True
+
+    def _toggle_theme(self):
+        self._set_theme("light" if self._theme_name == "dark" else "dark")
+
+    def go_to(self, key):
+        self._active_page = key
+        self.navigator[key].setChecked(True)
+        self.path.setText(PAGES[key])
+        if key == "logs":
+            self._log_dirty = True
+        self.stack.setCurrentIndex(tuple(self.pages).index(key))
+        self.inspector.setVisible(key in ("overview", "robot", "tests"))
+        self._update_nav_icons()
+        self._refresh()
+
+    def _refresh(self):
+        state = self.session.state
+        runner = self.session.runner
+        self.overview.robot.set_state(state)
+        self.manual.robot.set_state(state)
+        if self._active_page == "overview":
+            self.overview.update_device(state, tuple(self.session.samples), self.session.now, self.session.transport)
+        if self._active_page == "telemetry":
+            self.telemetry.update_data(state, self.session.transport, self.session.now)
+        self.devices.update_data(self.session.now)
+        if self._active_page == "logs" and self._log_dirty:
+            self.logs.refresh()
+            self._log_dirty = False
+        if self.session.journal_error:
+            self.logs.status.setText(self.session.journal_error)
+        self.inspector.update_device(state, runner, self.session.now)
+        self.manual.refresh()
+        self.tests.refresh()
+        self.stop_btn.setEnabled(runner.can_stop(self.session.now))
+        retry_stop = runner.phase == "failed" and runner.stop_unconfirmed
+        self.stop_btn.setText("重试停止" if retry_stop else "停止运行")
+        transport = self.session.transport
+        if isinstance(transport, SimulatedTransport):
+            self.connect_btn.setText("断开模拟连接" if transport.connected else "连接模拟设备")
+            self.device_kind.setText("模拟数据")
+        else:
+            self.connect_btn.setText("设备连接")
+            authorized = getattr(transport, "enabled", False)
+            self.device_kind.setText("真机 · 控制已授权" if authorized else "真机 · 监测")
+        connectivity = "反馈在线" if state else "等待反馈"
+        self.device_state.setText(connectivity)
+        self.footer_link.setText(f"{self.session.transport.label}   /   {connectivity}")
+        self.footer_phase.setText(phase_label(runner))
+        if self._leave and not runner.active:
+            if not runner.stop_unconfirmed and state is not None and state.stopped:
+                C.QTimer.singleShot(0, self.close)
+            else:
+                self._leave = False
+
+    def closeEvent(self, event):
+        if self._close_dialog_open:
+            event.ignore()
+            return
+        runner = self.session.runner
+        if not self._leave:
+            self._close_dialog_open = True
+            try:
+                if not self.tests.can_discard():
+                    event.ignore()
+                    return
+                if runner.stop_unconfirmed and not runner.active and not ask(
+                    self, "停止状态未确认", "请在设备端确认已停止。是否仍要退出上位机？",
+                ):
+                    event.ignore()
+                    return
+            finally:
+                self._close_dialog_open = False
+        if runner.active or (not runner.stop_unconfirmed and runner.can_stop(self.session.now)):
+            self._leave = True
+            self.session.stop()
+            event.ignore()
+            return
+        self.session.timer.stop()
+        self.session.record("系统", "关闭控制台")
+        self.devices.close_readers()
+        if isinstance(self.session.transport, SDKTransport):
+            self.session.transport.close()
+        super().closeEvent(event)
+
+
+def main():
+    app = W.QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setOrganizationName("SERES-Go2")
+    app.setApplicationName("ControlDesk")
+    data = Path(C.QStandardPaths.writableLocation(C.QStandardPaths.AppLocalDataLocation))
+    try:
+        data.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        warn(None, "无法打开应用数据目录", str(exc))
+        return 1
+    lock = C.QLockFile(str(data / "ControlDesk.lock"))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(0):
+        message = ("控制台已启动，请切回现有窗口。" if lock.error() == C.QLockFile.LockFailedError
+                   else f"无法锁定应用数据目录：{data}")
+        warn(None, "无法启动控制台", message)
+        return 1
+    try:
+        window = MainWindow(data / "motion_scenarios.json",
+                            legacy=data.parent / "MotionControl" / "motion_scenarios.json")
+        window.show()
+        return app.exec_()
+    finally:
+        lock.unlock()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
