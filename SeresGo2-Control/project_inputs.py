@@ -2,13 +2,15 @@
 
 import importlib.util
 import json
+import sys
 from contextlib import contextmanager
 from math import isfinite
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic
 
-HAL_ROOT = Path(__file__).resolve().parents[1] / "Seres-RoboDog-main"
+APP_DIR = Path(__file__).resolve().parent
+HAL_ROOT = (APP_DIR if getattr(sys, "frozen", False) else APP_DIR.parent) / "Seres-RoboDog-main"
 
 
 def hal_module(name):

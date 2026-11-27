@@ -64,12 +64,25 @@ def theme(p, scale=1):
     QPushButton[role="primary"]:enabled { background: $blue; border-color: $blue; color: $white; font-weight: bold; }
     QPushButton[role="primary"]:hover:enabled { background: $blue_hover; }
     QPushButton[role="stop"]:enabled { background: $red_bg; color: $red; }
+    QPushButton[role="emergency"] { background: #b91c27; color: #ffffff;
+        border-color: #e54853; font-weight: bold; padding-left: 14px; padding-right: 14px; }
+    QPushButton[role="emergency"]:hover { background: #d22c38; border-color: #ffadb0; }
+    QTabWidget::pane { border: 1px solid $line; background: $inset; }
+    QTabBar::tab { background: $inset; color: $muted; border: 1px solid $line;
+        padding: 6px 10px; margin-right: 2px; }
+    QTabBar::tab:selected { background: $selected; color: $ink; border-color: $blue; }
+    QTabBar::tab:hover:!selected { background: $hover; color: $ink; }
+    QTabWidget#workConditions::pane { border: 1px solid $line; border-radius: 4px; background: $panel; }
+    QTabWidget#workConditions QTabBar::tab { border-radius: 3px; padding: 4px 10px;
+        background: $inset; color: $muted; margin-right: 3px; }
+    QTabWidget#workConditions QTabBar::tab:selected { background: $selected; color: $ink; border-color: $blue; }
+    QTabWidget#workConditions QTabBar::tab:hover:!selected { background: $hover; color: $ink; }
     QPushButton[role="nav"] { text-align: left; background: transparent; border: 1px solid transparent;
                            padding: 7px 9px; color: $muted; }
     QPushButton[role="nav"]:hover { background: $hover; }
     QPushButton[role="nav"]:checked, QPushButton[role="seg"]:checked, QPushButton[role="mode"]:checked {
         background: $selected; border-color: $blue; color: $ink; }
-    QPushButton[role="mode"] { text-align: left; font-weight: bold; padding: 8px 12px; }
+    QPushButton[role="mode"] { text-align: left; font-weight: normal; padding: 3px 9px; }
     QPushButton[role="seg"] { min-height: 16px; font-size: 11px; padding: 4px 7px; }
     QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit {
         border: 1px solid $line; border-radius: 4px; background: $inset; padding: 4px 7px; }

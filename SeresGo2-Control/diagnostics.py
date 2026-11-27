@@ -145,7 +145,7 @@ class DevicesPage(W.QWidget):
                                 None))
         self.arm = action("授权本次会话运动控制", self._arm)
         body.addWidget(self.arm)
-        tip = text("默认只读。授权后支持站立、直行和停止。直行最高 0.50 m/s。", "muted")
+        tip = text("默认只读。授权后按桥接版本启用 Go2 动作。SDK 应答与设备反馈分别显示。", "muted")
         tip.setWordWrap(True)
         body.addWidget(tip)
         root.addWidget(panel)

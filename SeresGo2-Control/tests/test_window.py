@@ -93,6 +93,100 @@ class WindowTests(unittest.TestCase):
         self.tick(0.3)
         self.assertEqual(self.window.session.runner.phase, "done")
 
+    def test_default_gaits_are_timed_and_stairs_cannot_send(self):
+        self.window.navigator["robot"].click()
+        manual = self.window.manual
+        runner = self.window.session.runner
+        manual.choice_buttons["stairs"].click()
+        self.assertFalse(manual.send.isEnabled())
+        self.assertIn("待赛力斯确认", manual.hint.text())
+        self.assertEqual(runner.phase, "ready")
+        for gait in ("fast", "turn", "in_place"):
+            with self.subTest(gait=gait):
+                manual.choice_buttons[gait].click()
+                self.assertTrue(manual.send.isEnabled())
+                self.assertTrue(manual.duration.isEnabled())
+                manual.duration.setValue(2)
+                manual.send.click()
+                self.tick(0.4)
+                self.assertEqual(runner.phase, "running")
+                self.assertEqual(runner.state.gait, gait)
+                if gait == "in_place":
+                    self.assertEqual(runner.state.speed, 0)
+                self.tick(2.1)
+                self.assertEqual(runner.phase, "stopping")
+                self.tick(0.3)
+                self.assertEqual(runner.phase, "done")
+
+    def test_go2_sdk_action_is_visible_and_has_explicit_parameters(self):
+        self.window.go_to("robot")
+        manual = self.window.manual
+        manual.choice_buttons["euler"].click()
+        self.assertTrue(manual.sdk_options.isVisible())
+        manual.euler_angles[1].setValue(0.15)
+        self.assertEqual(manual._selected_step().sdk_args, (0, 0.15, 0))
+        self.assertFalse(manual.send.isEnabled())
+
+    def test_language_toggle_preserves_command_ids_and_log_filter(self):
+        w = self.window
+        w.go_to("robot")
+        button = w.manual.choice_buttons["damp"]
+        self.assertEqual(button.text(), "阻尼")
+        self.assertEqual(w.connect_btn.text(), "断开连接")
+        w.language_btn.click()
+        self.assertEqual(button.text(), "Damping")
+        self.assertEqual(w.connect_btn.text(), "Disconnect")
+        w.go_to("logs")
+        w.logs.category.setCurrentIndex(w.logs.category.findText("Execution"))
+        self.assertEqual(w.logs._filter()[0], "执行")
+        self.assertEqual(w.tests.table.cellWidget(0, 1).currentData(), "stand")
+        w.language_btn.click()
+        self.assertEqual(button.text(), "阻尼")
+        self.assertEqual(w.logs.category.currentText(), "执行")
+
+    def test_execution_records_clear_on_close_without_losing_history(self):
+        self.assertEqual(self.window.inspector.log.count(), 0)
+        self.window.session.record("执行", "本次会话记录")
+        self.assertEqual(self.window.inspector.log.count(), 1)
+        journal = self.window.session.journal
+        self.assertTrue(self.window.close())
+        self.assertEqual(self.window.inspector.log.count(), 0)
+        self.assertTrue(journal.query("执行", "本次会话记录"))
+        self.assertEqual(self.open_window().inspector.log.count(), 0)
+
+    def test_global_emergency_stop_requires_stop_confirmation_and_reset(self):
+        self.walk()
+        runner = self.window.session.runner
+        self.window.go_to("logs")
+        self.assertTrue(self.window.emergency_btn.isVisible())
+        self.window.emergency_btn.click()
+        self.assertTrue(runner.emergency_latched)
+        self.assertEqual(runner.phase, "stopping")
+        self.assertFalse(self.window.reset_stop_btn.isEnabled())
+        self.tick(0.3)
+        self.assertEqual(runner.phase, "cancelled")
+        self.assertFalse(self.window.manual.send.isEnabled())
+        self.assertFalse(self.window.tests.run.isEnabled())
+        with patch("start.ask", return_value=True):
+            self.window.reset_stop_btn.click()
+        self.assertFalse(runner.emergency_latched)
+        self.assertTrue(self.window.tests.run.isEnabled())
+
+    def test_duplicate_and_run_single_step(self):
+        self.window.go_to("tests")
+        page = self.window.tests
+        page.table.selectRow(1)
+        original = page._values()
+        page.duplicate.click()
+        self.assertEqual(page._values(), original[:2] + [original[1]] + original[2:])
+        self.assertEqual(page.table.currentRow(), 2)
+        page.run_step.click()
+        self.tick(0.4)
+        runner = self.window.session.runner
+        self.assertEqual(runner.total, 1)
+        self.assertEqual(runner.state.mode, original[1][0])
+        self.assertEqual(runner.phase, "running")
+
     def test_urdf_views_render_and_share_moving_feedback(self):
         self.walk()
         manual, overview = self.window.manual.robot, self.window.overview.robot

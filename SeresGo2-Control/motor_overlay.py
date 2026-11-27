@@ -5,6 +5,7 @@ from qtpy import QtCore as C
 from qtpy import QtGui as G
 from qtpy import QtWidgets as W
 
+from localization import display
 from motion_control import MOTOR_NAMES, Runner
 
 
@@ -112,7 +113,8 @@ class MotorOverlay(W.QFrame):
                 status = motor_status(self.view.state, sample)
                 temperature = motor_value(sample.temperature if sample else None, "°C", status)
                 torque = motor_value(sample.torque if sample else None, "N·m", status)
-                text = f"{name[:2]} · {MOTOR_NAMES[name].split(' · ')[1]}  {temperature}  /  {torque}"
+                axis = display(MOTOR_NAMES[name].split(" · ")[1], getattr(self.window(), "_ui_language", "zh"))
+                text = f"{name[:2]} · {axis}  {temperature}  /  {torque}"
                 width = metrics.horizontalAdvance(text) + 14
                 left = max(8, min(x + 12, self.view.width() - width - 8))
                 top = max(35, y - 32)

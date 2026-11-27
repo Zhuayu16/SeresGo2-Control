@@ -11,4 +11,5 @@ __pycache__/
 *.log
 build/
 build-go2/
+dist/
 /unitree_sdk2-main/

@@ -1,6 +1,7 @@
 """URDF transforms and kinematic gait previews for the simulated Go2."""
 
 import math
+import sys
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -8,8 +9,10 @@ from xml.etree import ElementTree as ET
 
 import numpy as np
 
+from motion_control import NO_TRANSLATION
+
 APP_DIR = Path(__file__).resolve().parent
-URDF_PATH = APP_DIR.parent / "go2_description.urdf"
+URDF_PATH = (APP_DIR if getattr(sys, "frozen", False) else APP_DIR.parent) / "go2_description.urdf"
 MESH_PATH = APP_DIR / "assets" / "go2" / "meshes.npz"
 LEGS = ("FL", "FR", "RL", "RR")
 
@@ -82,20 +85,28 @@ class Go2Model:
 
     def joint_angles(self, mode, gait, speed, time, lift):
         """Generate diagonal foot trajectories and solve the sagittal leg angles."""
-        cadence = {"straight": 1.45, "fast": 2.45, "turn": 1.65, "in_place": 1.8}.get(gait, 1.45)
+        cadence = {"fast": 2.45, "turn": 1.65, "in_place": 1.8, "static_walk": 1.1,
+                   "trot": 2.7, "economic": 1.25}.get(gait, 1.45)
         cadence += min(max(speed, 0), 2) * 0.35
-        height = 0.165 if mode == "idle" else 0.30
+        height = {"idle": 0.165, "crouch": 0.125, "balance": 0.29, "damp": 0.125}.get(mode, 0.30)
         if mode == "jump":
             height = 0.225 + min(lift, 0.15) * 0.6
         angles = {}
         for leg, (upper, lower) in self.leg_lengths.items():
-            x, z, hip = 0.0, -height, 0.0
+            leg_height = (0.29 if leg.startswith("F") else 0.17) if mode == "sit" else height
+            x, z, hip = 0.0, -leg_height, 0.0
             if mode == "walk":
                 offset = 0 if leg in ("FL", "RR") else 0.5
+                if gait == "static_walk":
+                    offset = LEGS.index(leg) / 4
                 phase = (time * cadence + offset) % 1
                 span = min(speed / (4 * cadence), 0.105)
-                if gait == "in_place":
+                if gait in NO_TRANSLATION or gait in ("left", "right"):
                     span = 0.0
+                    if gait != "in_place":
+                        hip = (0.09 if gait in ("left", "yaw_left") else -0.09) * math.sin(2 * math.pi * phase)
+                elif gait == "reverse":
+                    span = -span
                 elif gait == "turn":
                     span *= 0.65 if leg.endswith("L") else 1.15
                     hip = 0.035 * math.sin(2 * math.pi * phase)

@@ -26,6 +26,7 @@ from appearance import (
 )
 from diagnostics import DevicesPage, TelemetryPage
 from journal import Journal, LogPage
+from localization import display, translate_widgets
 from motion_control import GAITS, MODES, Runner, ScenarioStore, SimulatedTransport
 from pages import ManualPage, Overview, TestsPage, ask, warn
 from sdk_transport import SDKTransport
@@ -37,10 +38,13 @@ PAGES = {
 PHASES = {
     "ready": "就绪", "waiting": "等待工况反馈", "running": "用例执行中", "stopping": "等待停止反馈",
     "switched": "工况已确认", "done": "用例已完成", "cancelled": "已停止", "failed": "执行异常",
+    "accepted": "SDK 已应答", "observing": "等待现场确认",
 }
 
 
 def phase_label(runner):
+    if runner.phase == "observing":
+        return PHASES["observing"]
     if runner.manual_motion:
         return "手动运行中"
     if runner.phase == "failed" and runner.stop_unconfirmed:
@@ -111,6 +115,14 @@ class ControlSession(C.QObject):
         self.runner.cancel(monotonic())
         self.tick()
 
+    def emergency_stop(self):
+        self.runner.emergency_stop(monotonic())
+        self.tick()
+
+    def reset_emergency(self):
+        self.runner.reset_emergency(monotonic())
+        self.tick()
+
     def select_sdk(self, argv, control):
         self._check_switch(argv if control else None)
         self.select_transport(SDKTransport(argv, control))
@@ -139,7 +151,9 @@ class ControlSession(C.QObject):
             self.runner.transport = transport
             self.runner.state = None
         else:
+            latched = self.runner.emergency_latched
             self.runner = Runner(transport)
+            self.runner.emergency_latched = latched
         self.samples.clear()
         self._link_status = None
         self.record("通信", f"切换数据源 · {transport.label}")
@@ -221,6 +235,8 @@ class Inspector(W.QWidget):
         root.addWidget(log, 1)
 
     def record(self, stamp, category, detail):
+        if category == "系统":
+            return
         if self.log.count() >= 250:
             self.log.takeItem(0)
         item = W.QListWidgetItem()
@@ -296,6 +312,7 @@ class MainWindow(W.QMainWindow):
         self._leave = False
         self._close_dialog_open = False
         self._theme_name = "dark"
+        self._ui_language = "zh"
         self._active_page = None
         self._ui_scale = 1
         journal = None
@@ -314,7 +331,7 @@ class MainWindow(W.QMainWindow):
         except (ValueError, OSError) as exc:
             store_error = str(exc)
         self.overview = Overview(self.go_to)
-        self.manual = ManualPage(self.session, self.go_to)
+        self.manual = ManualPage(self.session)
         self.tests = TestsPage(self.session, store, store_error)
         self.inspector = Inspector()
         self.telemetry = TelemetryPage()
@@ -392,6 +409,7 @@ class MainWindow(W.QMainWindow):
             self.overview.panels.set_ui_scale(factor)
             self.overview.plot.set_ui_scale(factor)
             self.tests.set_ui_scale(factor)
+            self.manual.set_ui_scale(factor)
             self._set_theme(self._theme_name)
             self.inspector.set_ui_scale(factor)
         self.sidebar.setFixedWidth(max(156, min(round(172 * factor), round(self.width() * 0.12))))
@@ -411,7 +429,7 @@ class MainWindow(W.QMainWindow):
         self.brand_mark = text()
         self.brand_mark.setObjectName("seresLogo")
         self.brand_mark.setAlignment(C.Qt.AlignCenter)
-        self.brand_mark.setFixedSize(101, 35)
+        self.brand_mark.setFixedSize(58, 44)
         self.brand = G.QIcon(str(Path(__file__).resolve().parent / "assets" / "seres-logo.png"))
         self.setWindowIcon(self.brand)
         layout.addWidget(self.brand_mark)
@@ -424,15 +442,26 @@ class MainWindow(W.QMainWindow):
         self.path = text("设备总览", "muted")
         layout.addWidget(self.path)
         layout.addStretch(1)
-        self.device_kind = text(self.session.transport.label, "muted")
-        layout.addWidget(self.device_kind)
-        self.connect_btn = action("断开模拟连接", self._connection_action)
+        self.connect_btn = action("断开连接", self._connection_action)
         layout.addWidget(self.connect_btn)
+        self.language_btn = action("English", self._toggle_language)
+        layout.addWidget(self.language_btn)
         self.theme_button = action("切换浅色", self._toggle_theme)
         layout.addWidget(self.theme_button)
         self.stop_btn = action("停止运行", self.session.stop, "stop")
         layout.addWidget(self.stop_btn)
+        self.emergency_btn = action("软件急停", self.session.emergency_stop, "emergency")
+        self.emergency_btn.setToolTip("锁定上位机运动操作，并通过当前控制链路请求停止。")
+        layout.addWidget(self.emergency_btn)
+        self.reset_stop_btn = action("解除急停", self._reset_emergency)
+        layout.addWidget(self.reset_stop_btn)
         return bar
+
+    def _reset_emergency(self):
+        if self.session.runner.can_reset_emergency(monotonic()):
+            if ask(self, display("解除软件急停", self._ui_language),
+                   display("确认设备已停稳、现场条件允许后解除急停。是否解除？", self._ui_language)):
+                self.session.reset_emergency()
 
     def _navigation(self):
         side = W.QFrame()
@@ -478,11 +507,12 @@ class MainWindow(W.QMainWindow):
         self._theme_name = name
         colors = PALETTES[name]
         self.setStyleSheet(theme(colors, self._ui_scale))
+        self.manual.set_ui_scale(self._ui_scale)
         self.overview.apply_colors(colors)
         self.manual.robot.set_colors(colors)
         self.work_area.set_handle_colors(colors)
         self.overview.panels.set_handle_colors(colors)
-        self.brand_mark.setPixmap(self.brand.pixmap(round(88 * self._ui_scale), round(28 * self._ui_scale)))
+        self.brand_mark.setPixmap(self.brand.pixmap(round(50 * self._ui_scale), round(38 * self._ui_scale)))
         self._update_nav_icons()
         self.theme_button.setText("切换浅色" if name == "dark" else "切换深色")
         theme_size = round(17 * self._ui_scale)
@@ -497,16 +527,33 @@ class MainWindow(W.QMainWindow):
             item.setIcon(icon(key, colors["bright"] if key == self._active_page else colors["muted"], size))
 
     def _connection_action(self):
-        if isinstance(self.session.transport, SimulatedTransport):
+        transport = self.session.transport
+        if isinstance(transport, SimulatedTransport):
             self.session.toggle_simulator()
-        else:
-            self.go_to("devices")
+        elif isinstance(transport, SDKTransport):
+            try:
+                if transport.closed:
+                    self.session.select_sdk(transport.argv, transport.control)
+                else:
+                    self.session._check_switch()
+                    transport.close()
+                    self.session.record("通信", "已断开连接")
+                    self.session.tick()
+            except ValueError as exc:
+                warn(self, "设备连接", str(exc))
+
+    def _toggle_language(self):
+        self._ui_language = "en" if self._ui_language == "zh" else "zh"
+        self.language_btn.setText("中文" if self._ui_language == "en" else "English")
+        translate_widgets(self, self._ui_language)
+        self._refresh()
 
     def _mark_logs_dirty(self, *_):
         self._log_dirty = True
 
     def _toggle_theme(self):
         self._set_theme("light" if self._theme_name == "dark" else "dark")
+        translate_widgets(self, self._ui_language)
 
     def go_to(self, key):
         self._active_page = key
@@ -540,18 +587,21 @@ class MainWindow(W.QMainWindow):
         self.stop_btn.setEnabled(runner.can_stop(self.session.now))
         retry_stop = runner.phase == "failed" and runner.stop_unconfirmed
         self.stop_btn.setText("重试停止" if retry_stop else "停止运行")
+        self.emergency_btn.setText("急停已锁定" if runner.emergency_latched else "软件急停")
+        self.reset_stop_btn.setVisible(runner.emergency_latched)
+        self.reset_stop_btn.setEnabled(runner.can_reset_emergency(self.session.now))
         transport = self.session.transport
         if isinstance(transport, SimulatedTransport):
-            self.connect_btn.setText("断开模拟连接" if transport.connected else "连接模拟设备")
-            self.device_kind.setText("模拟数据")
+            self.connect_btn.setText("断开连接" if transport.connected else "连接")
         else:
-            self.connect_btn.setText("设备连接")
-            authorized = getattr(transport, "enabled", False)
-            self.device_kind.setText("真机 · 控制已授权" if authorized else "真机 · 监测")
+            self.connect_btn.setText("连接" if transport.closed else "断开连接")
         connectivity = "反馈在线" if state else "等待反馈"
         self.device_state.setText(connectivity)
         self.footer_link.setText(f"{self.session.transport.label}   /   {connectivity}")
-        self.footer_phase.setText(phase_label(runner))
+        phase = phase_label(runner)
+        self.footer_phase.setText(f"急停锁定 · {phase}" if runner.emergency_latched else phase)
+        if self._ui_language == "en":
+            translate_widgets(self, "en", active_page=self.pages[self._active_page])
         if self._leave and not runner.active:
             if not runner.stop_unconfirmed and state is not None and state.stopped:
                 C.QTimer.singleShot(0, self.close)
@@ -583,6 +633,7 @@ class MainWindow(W.QMainWindow):
             return
         self.session.timer.stop()
         self.session.record("系统", "关闭控制台")
+        self.inspector.log.clear()
         self.devices.close_readers()
         if isinstance(self.session.transport, SDKTransport):
             self.session.transport.close()

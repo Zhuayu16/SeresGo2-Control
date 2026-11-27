@@ -45,7 +45,8 @@ class LogPage(W.QWidget):
         layout.addLayout(heading("运行日志", "记录连接、操作、指令返回、工况反馈和异常。"))
         panel, body = card()
         self.category = W.QComboBox()
-        self.category.addItems(("全部类别", "系统", "通信", "设备", "指令", "执行", "反馈", "异常", "桥接"))
+        for category in ("全部类别", "系统", "通信", "设备", "指令", "执行", "反馈", "异常", "桥接"):
+            self.category.addItem(category, category)
         self.search = W.QLineEdit()
         self.search.setPlaceholderText("搜索设备、指令、错误码")
         self.export = action("导出 CSV", self._export)
@@ -72,7 +73,7 @@ class LogPage(W.QWidget):
         self.export.setEnabled(journal is not None)
 
     def _filter(self):
-        return self.category.currentText() if self.category.currentIndex() else "", self.search.text().strip()
+        return self.category.currentData() if self.category.currentIndex() else "", self.search.text().strip()
 
     def refresh(self):
         if self.journal is None:

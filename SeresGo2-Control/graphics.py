@@ -12,6 +12,7 @@ from qtpy import QtWidgets as W
 
 from appearance import PALETTES
 from go2_model import URDF_PATH, load_model
+from localization import display
 from go2_render import detail_renderer
 from motor_overlay import MotorOverlay
 
@@ -199,6 +200,7 @@ class RobotView(W.QWidget):
 
     def _draw(self, painter):
         p = self.colors
+        language = getattr(self.window(), "_ui_language", "zh")
         gradient = G.QLinearGradient(0, 0, 0, self.height())
         gradient.setColorAt(0, G.QColor(p["canvas"]))
         gradient.setColorAt(1, G.QColor(p["inset"]))
@@ -207,7 +209,7 @@ class RobotView(W.QWidget):
         painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
         if self.model is None:
             painter.setPen(G.QColor(p["red"]))
-            painter.drawText(self.rect(), C.Qt.AlignCenter, "Go2 模型加载失败 · 悬停查看原因")
+            painter.drawText(self.rect(), C.Qt.AlignCenter, display("Go2 模型加载失败 · 悬停查看原因", language))
             return
 
         width, height = max(1, self.width()), max(1, self.height())
@@ -240,14 +242,14 @@ class RobotView(W.QWidget):
         painter.setPen(G.QColor(p["muted"]))
         painter.drawText(
             self.rect().adjusted(12, 9, -12, -10), C.Qt.AlignTop | C.Qt.AlignLeft,
-            f"Go2 URDF  /  {'原始网格' if renderer else '兼容预览'}",
+            f"Go2 URDF  /  {display('原始网格' if renderer else '兼容预览', language)}",
         )
         painter.drawText(self.rect().adjusted(12, 9, -12, -10), C.Qt.AlignTop | C.Qt.AlignRight,
-                         "点击关节查看电机 · 拖动旋转")
+                         display("点击关节查看电机 · 拖动旋转", language))
         if self.state is None:
             painter.setPen(G.QColor(p["red"]))
             painter.drawText(self.rect().adjusted(12, 9, -12, -10),
-                             C.Qt.AlignBottom | C.Qt.AlignRight, "无实时反馈")
+                             C.Qt.AlignBottom | C.Qt.AlignRight, display("无实时反馈", language))
 
     def _draw_axes(self, painter, camera):
         center = C.QPointF(42, self.height() - 40)

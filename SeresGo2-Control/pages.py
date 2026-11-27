@@ -1,11 +1,18 @@
 """Overview, manual control and automated test editor."""
 
+from dataclasses import replace
+
 from qtpy import QtCore as C
 from qtpy import QtWidgets as W
 
-from appearance import PanelSplit, action, card, controls, line, text
+from appearance import PanelSplit, action, card, controls, text
 from graphics import RobotView, SpeedPlot
-from motion_control import GAITS, MAX_DEMO_SPEED, MODES, PRESETS, Scenario, Step
+from localization import display
+from motion_control import (
+    GAIT_PRESETS, GAITS, GO2_ACTIONS, GO2_BOOLEAN_ACTIONS, GO2_SETTING_ACTIONS, MAX_DEMO_SPEED, MODES,
+    PENDING_MODES, POSTURE_PRESETS, PRESETS, TURN_IN_PLACE, Scenario, Step,
+    validate_runnable_step,
+)
 from sdk_transport import MAX_GO2_SPEED, SDKTransport
 
 
@@ -42,13 +49,16 @@ def speed_box(value):
 
 
 def ask(parent, title, message):
+    language = getattr(parent.window(), "_ui_language", "zh") if parent else "zh"
     return W.QMessageBox.question(
-        parent, title, message, W.QMessageBox.Yes | W.QMessageBox.No, W.QMessageBox.No,
+        parent, display(title, language), display(message, language),
+        W.QMessageBox.Yes | W.QMessageBox.No, W.QMessageBox.No,
     ) == W.QMessageBox.Yes
 
 
 def warn(parent, title, message):
-    dialog = W.QMessageBox(W.QMessageBox.Warning, title, message, parent=parent)
+    language = getattr(parent.window(), "_ui_language", "zh") if parent else "zh"
+    dialog = W.QMessageBox(W.QMessageBox.Warning, display(title, language), display(message, language), parent=parent)
     dialog.setTextFormat(C.Qt.PlainText)
     dialog.exec_()
 
@@ -108,7 +118,7 @@ class Overview(W.QWidget):
         soc = battery[0]
         temperatures = [motor.temperature for motor in motors if motor.temperature is not None]
         for label, value in zip(self.metrics, (
-            "SDK2 真机" if real else "模拟数据", f"{state.speed:.2f} m/s" if state else "—",
+            "SDK2 真机" if real and state else "已断开连接", f"{state.speed:.2f} m/s" if state else "—",
             f"{max(temperatures):.1f} °C" if temperatures else "—", f"{soc:.0f}%" if soc is not None else "—",
         )):
             label.setText(value)
@@ -125,63 +135,144 @@ class Overview(W.QWidget):
 
 
 class ManualPage(W.QWidget):
-    def __init__(self, session, go_to):
+    def __init__(self, session):
         super().__init__()
         self.session = session
         self.choices = W.QButtonGroup(self)
         self.choice_buttons = {}
         self._manual_ready = None
+        self._timings = {}
+        self._previous_selection = None
         root = W.QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(13)
-        root.addLayout(heading("机器狗控制", "选择目标工况，发送指令后在右侧查看设备确认。"))
-        box, layout = card(margins=(15, 13, 15, 14))
+        root.setSpacing(9)
+        self.send = action("发送指令", self._send, "primary")
+        self.send.setMinimumWidth(110)
+        title = W.QHBoxLayout()
+        title.addLayout(heading("机器狗控制", "选择目标工况，发送指令后在右侧查看设备确认。"), 1)
+        title.addWidget(self.send, 0, C.Qt.AlignTop)
+        root.addLayout(title)
+        box, layout = card(spacing=6, margins=(12, 9, 12, 9))
         layout.addWidget(text("目标工况", "section"))
-        modes = W.QGridLayout()
-        modes.setSpacing(8)
-        for index, (key, title, detail) in enumerate((
+        self.mode_tabs = W.QTabWidget()
+        self.mode_tabs.setObjectName("workConditions")
+        self.mode_tabs.setUsesScrollButtons(True)
+        common = (
             ("stand", "直立", "保持站立 · 静态功耗与姿态保持"),
-            ("walk", "行走", "连续行走 · 动态能耗与运行稳定性"),
+            ("walk", "慢走直行", ""),
             ("idle", "待机", "静止待命 · 功耗与温升基线"),
             ("custom", "自定义测试", "指定步态、速度和持续时间"),
-        )):
-            button = action(f"{title}\n{detail}", role="mode")
+            *((key, GAITS[key], "限时")
+              for key in ("fast", "turn", "in_place", "trot")),
+        )
+        directions = tuple((key, GAITS[key], "限时")
+                           for key in ("reverse", "left", "right", "yaw_left", "yaw_right", "static_walk", "economic"))
+        postures = tuple((key, MODES[key], "限时") for key in POSTURE_PRESETS)
+        self._add_choices("常用", common)
+        self._add_choices("方向与步态", directions)
+        self._add_choices("姿态与动作", postures)
+        reference = [(key, name, "") for key, (name, _) in GO2_ACTIONS.items()]
+        self._add_choices("模式与地形", [
+            ("damp", "阻尼", ""), *reference[:9], ("stairs", "爬楼", ""),
+        ])
+        self._add_choices("交互动作", reference[9:17])
+        self._add_choices("高级动作", reference[17:26])
+        self._add_choices("设备设置", reference[26:])
+        self.mode_tabs.currentChanged.connect(self._select_tab_choice)
+        layout.addWidget(self.mode_tabs)
+        self._build_parameters(layout)
+        root.addWidget(box)
+
+        self._build_preview(root)
+        self.choice_buttons["stand"].setChecked(True)
+        self._select_tab_choice(self.mode_tabs.currentIndex())
+        self._selection_changed()
+
+    def _add_choices(self, name, items):
+        tab = W.QWidget()
+        modes = W.QGridLayout(tab)
+        modes.setContentsMargins(7, 7, 7, 7)
+        modes.setHorizontalSpacing(6)
+        modes.setVerticalSpacing(5)
+        modes.setAlignment(C.Qt.AlignTop)
+        for index, (key, title, detail) in enumerate(items):
+            button = action(title, role="mode")
+            if key not in PENDING_MODES and detail:
+                button.setToolTip(detail)
             button.setCheckable(True)
-            button.setMinimumHeight(64)
+            button.setFixedHeight(34)
             button.clicked.connect(self._selection_changed)
             self.choices.addButton(button)
             self.choice_buttons[key] = button
-            modes.addWidget(button, index // 2, index % 2)
-        layout.addLayout(modes)
-        root.addWidget(box)
+            modes.addWidget(button, index // 3, index % 3)
+        self.mode_tabs.addTab(tab, name)
 
-        self.custom, layout = card(margins=(15, 13, 15, 14))
-        layout.addWidget(text("自定义测试参数", "section"))
-        form = W.QGridLayout()
-        form.setSpacing(8)
+    def _select_tab_choice(self, index):
+        tab = self.mode_tabs.widget(index)
+        self._fit_mode_tabs()
+        buttons = tab.findChildren(W.QPushButton)
+        if any(button.isChecked() for button in buttons):
+            return
+        for button in buttons:
+            if button.isEnabled():
+                button.click()
+                return
+
+    def _fit_mode_tabs(self):
+        if self.mode_tabs.currentWidget() is not None:
+            height = self.mode_tabs.currentWidget().sizeHint().height() + self.mode_tabs.tabBar().sizeHint().height()
+            self.mode_tabs.setFixedHeight(height + 4)
+
+    def set_ui_scale(self, _factor):
+        self._fit_mode_tabs()
+
+    def _build_parameters(self, layout):
+        self.custom, form = card("inset", spacing=5, margins=(8, 5, 8, 5))
         self.gait = combo(GAITS)
         self.speed = speed_box(0.4)
-        self.speed.setMinimum(0.05)
         self.speed.setSuffix(" m/s")
-        self.duration = integer(5, 600, 30, " s")
-        for col, (title, field) in enumerate((
-            ("步态", self.gait), ("目标速度", self.speed), ("持续时间", self.duration),
-        )):
-            form.addWidget(text(title, "muted"), 0, col)
-            form.addWidget(field, 1, col)
-            form.setColumnStretch(col, 1)
-            field.setAccessibleName(title)
-        layout.addLayout(form)
-        root.addWidget(self.custom)
-
-        command, layout = card(margins=(15, 13, 15, 14))
-        layout.addWidget(text("工况执行", "section"))
+        self.duration = integer(1, 600, 30, " s")
+        self.duration.setAccessibleName("持续时间")
+        self.custom_gait = W.QWidget()
+        row = W.QHBoxLayout(self.custom_gait)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(text("步态", "muted"))
+        row.addWidget(self.gait)
+        row.addWidget(text("速度", "muted"))
+        row.addWidget(self.speed)
+        self.limit = W.QCheckBox("限时")
+        self.limit.toggled.connect(self.refresh)
+        form.addLayout(controls(self.custom_gait, self.limit, text("持续时间", "muted"), self.duration, None))
+        layout.addWidget(self.custom)
+        self.sdk_options, option_layout = card("inset", spacing=5, margins=(8, 5, 8, 5))
+        self.sdk_options_stack = W.QStackedWidget()
+        angles = W.QWidget()
+        angle_layout = W.QHBoxLayout(angles)
+        angle_layout.setContentsMargins(0, 0, 0, 0)
+        self.euler_angles = []
+        for label in ("横滚", "俯仰", "偏航"):
+            field = W.QDoubleSpinBox()
+            field.setRange(-0.30, 0.30)
+            field.setSingleStep(0.05)
+            field.setSuffix(" rad")
+            field.setAccessibleName(label)
+            self.euler_angles.append(field)
+            angle_layout.addWidget(text(label, "muted"))
+            angle_layout.addWidget(field)
+        self.sdk_options_stack.addWidget(angles)
+        self.sdk_level = combo({-1: "低速档", 0: "标准档", 1: "高速档"})
+        self.sdk_level.setCurrentIndex(1)
+        self.sdk_options_stack.addWidget(self.sdk_level)
+        self.sdk_flag = combo({0: "关闭", 1: "开启"})
+        self.sdk_flag.setCurrentIndex(1)
+        self.sdk_options_stack.addWidget(self.sdk_flag)
+        option_layout.addWidget(self.sdk_options_stack)
+        layout.addWidget(self.sdk_options)
         self.hint = text("", "muted")
         self.hint.setWordWrap(True)
         layout.addWidget(self.hint)
-        self.send = action("发送指令", self._send, "primary")
-        layout.addLayout(controls(action("编排多步骤用例", lambda: go_to("tests")), None, self.send))
-        root.addWidget(command)
+
+    def _build_preview(self, root):
         pose, layout = card()
         layout.addWidget(text("姿态响应", "section"))
         self.robot = RobotView()
@@ -189,26 +280,65 @@ class ManualPage(W.QWidget):
         self.robot.set_side_view(True)
         layout.addWidget(self.robot, 1)
         root.addWidget(pose, 1)
-        self.choice_buttons["stand"].setChecked(True)
-        self._selection_changed()
 
     def _selected(self):
         return next(key for key, button in self.choice_buttons.items() if button.isChecked())
 
     def _selection_changed(self):
-        custom = self._selected() == "custom"
-        self.custom.setVisible(custom)
+        selected = self._selected()
+        if selected != self._previous_selection:
+            if self._previous_selection is not None:
+                self._timings[self._previous_selection] = (self.limit.isChecked(), self.duration.value())
+            preset = GAIT_PRESETS.get(selected) or POSTURE_PRESETS.get(selected)
+            default = (True, preset.steps[0].duration) if preset else (selected == "custom", 30)
+            limited, duration = self._timings.get(selected, default)
+            with C.QSignalBlocker(self.limit):
+                self.limit.setChecked(limited)
+            self.duration.setValue(duration)
+            self._previous_selection = selected
+        self.custom_gait.setVisible(selected == "custom")
+        self.limit.setVisible(selected in ("stand", "walk", "idle"))
+        self.custom.setVisible(selected not in PENDING_MODES and selected not in GO2_ACTIONS and selected != "damp")
+        options_index = {"euler": 0, "speed_level": 1}.get(selected, 2)
+        self.sdk_options_stack.setCurrentIndex(options_index)
+        self.sdk_options.setVisible(selected in ("euler", "speed_level") or selected in GO2_BOOLEAN_ACTIONS)
         self.refresh()
+
+    def _sdk_args(self, mode):
+        if mode == "euler":
+            return tuple(field.value() for field in self.euler_angles)
+        if mode == "speed_level":
+            return (self.sdk_level.currentData(),)
+        if mode in GO2_BOOLEAN_ACTIONS:
+            return (self.sdk_flag.currentData(),)
+        return ()
+
+    def _selected_step(self):
+        mode = self._selected()
+        if mode == "custom":
+            return Step("walk", self.speed.value(), self.duration.value(), self.gait.currentData())
+        preset = GAIT_PRESETS.get(mode) or POSTURE_PRESETS.get(mode)
+        if preset is not None:
+            speed = min(preset.steps[0].speed, MAX_GO2_SPEED) if isinstance(self.session.transport, SDKTransport) else preset.steps[0].speed
+            return replace(preset.steps[0], duration=self.duration.value(), speed=speed)
+        return Step(mode, 0.30 if mode == "walk" else 0, self.duration.value(), sdk_args=self._sdk_args(mode))
 
     def _send(self):
         mode = self._selected()
+        preset = GAIT_PRESETS.get(mode) or POSTURE_PRESETS.get(mode)
         try:
+            step = self._selected_step()
             if mode == "custom":
-                step = Step("walk", self.speed.value(), self.duration.value(), self.gait.currentData())
                 case = Scenario(f"自定义 · {GAITS[step.gait]}", (step,))
                 self.session.start_case(case)
+            elif preset is not None:
+                self.session.start_case(replace(preset, steps=(step,)))
+            elif mode in PENDING_MODES:
+                raise ValueError(PENDING_MODES[mode])
+            elif self.limit.isChecked() and mode in ("stand", "walk", "idle"):
+                self.session.start_case(Scenario(MODES[mode], (step,)))
             else:
-                self.session.switch_mode(Step(mode, 0.30 if mode == "walk" else 0, 1))
+                self.session.switch_mode(step)
         except ValueError as exc:
             warn(self, "指令未发送", str(exc))
 
@@ -216,31 +346,73 @@ class ManualPage(W.QWidget):
         runner = self.session.runner
         active = runner.active
         real = isinstance(self.session.transport, SDKTransport)
-        key = (active, real)
+        key = (active, real, real and self.session.transport.supports_sport)
         if self._manual_ready != key:
             self._manual_ready = key
-            for mode, button in self.choice_buttons.items():
-                button.setEnabled(not active and (not real or mode != "idle"))
+            self.mode_tabs.setEnabled(not active)
+            for button in self.choice_buttons.values():
+                button.setEnabled(not active)
             self.speed.setMaximum(MAX_GO2_SPEED if real else MAX_DEMO_SPEED)
-            if real:
+            if real and not self.session.transport.supports_sport:
                 self.gait.setCurrentIndex(0)
-                if self.choice_buttons["idle"].isChecked():
-                    self.choice_buttons["stand"].setChecked(True)
-            self.gait.setEnabled(not real)
+            self.gait.setEnabled(not real or self.session.transport.supports_sport)
             self.custom.setEnabled(not active)
+            self.sdk_options.setEnabled(not active)
         if runner.stop_unconfirmed and not active:
             self.send.setEnabled(False)
             self.hint.setText("停止状态未确认。设备在线后可点击「重试停止」。")
+            return
+        selected = self._selected()
+        timed = selected in ("custom", *GAIT_PRESETS, *POSTURE_PRESETS) or self.limit.isChecked()
+        self.duration.setEnabled(not active and timed)
+        if runner.emergency_latched:
+            self.send.setEnabled(False)
+            self.hint.setText("软件急停锁定中。确认停止后，在顶部解除急停。")
+            return
+        if selected in PENDING_MODES:
+            self.send.setEnabled(False)
+            self.hint.setText(PENDING_MODES[selected])
+            return
+        if selected == "damp":
+            try:
+                validate_runnable_step(self.session.transport, Step("damp", 0, 1))
+            except ValueError as exc:
+                self.send.setEnabled(False)
+                self.hint.setText(str(exc))
+                return
+            self.send.setEnabled(self.session.can_start())
+            self.hint.setText("阻尼会解除主动站立支撑，请先确认设备静止并留足空间。")
+            return
+        try:
+            chosen_step = self._selected_step()
+            validate_runnable_step(self.session.transport, chosen_step)
+        except ValueError as exc:
+            self.send.setEnabled(False)
+            self.hint.setText(str(exc))
             return
         if real and not self.session.transport.enabled:
             self.send.setEnabled(False)
             self.hint.setText("在「设备连接」中确认双路 DDS 反馈并授权运动控制。")
             return
-        if self._selected() == "custom":
+        if selected in GO2_ACTIONS:
+            self.send.setEnabled(self.session.can_start())
+            self.hint.setText("设备设置和查询的返回结果显示在执行记录中。" if selected in GO2_SETTING_ACTIONS
+                              else "单独下发，返回 SDK 应答。动作结束请核对设备状态并点击「停止运行」。")
+            return
+        if timed:
             ready = self.session.can_start()
             self.send.setEnabled(ready)
+            preset = GAIT_PRESETS.get(selected)
+            description = "限时运行，时间结束后等待设备确认停止。"
+            if preset is not None:
+                step = chosen_step
+                unit = "rad/s" if selected in TURN_IN_PLACE else "m/s"
+                speed_label = "无平移" if selected == "in_place" else f"目标速度 {step.speed:.2f} {unit}"
+                description = f"{speed_label}。到时等待停止反馈。"
+            elif selected in POSTURE_PRESETS:
+                description = "保持所选姿态。到时等待停止反馈。"
             self.hint.setText(
-                "限时运行，时间结束后等待设备确认停止。" if ready or active
+                description if ready or active
                 else "设备静止且反馈正常后，可以开始限时测试。"
             )
         else:
@@ -261,7 +433,7 @@ class TestsPage(W.QWidget):
         root = W.QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(12)
-        root.addLayout(heading("测试管理", "编排测试步骤、保存典型用例，并根据设备反馈自动执行。"))
+        root.addLayout(heading("测试管理", "选择用例、编排步骤，再按当前设备能力执行。"))
 
         library, layout = card()
         self.presets = combo({i: case.name for i, case in enumerate(PRESETS)})
@@ -269,7 +441,7 @@ class TestsPage(W.QWidget):
         self.load_preset = action("载入预设", self._open_preset)
         self.new = action("新建", self._new_case)
         layout.addLayout(controls(
-            text("测试用例", "section"), None, self.presets, self.load_preset, self.new,
+            text("1  选择用例", "section"), None, self.presets, self.load_preset, self.new,
         ))
         self.saved = W.QComboBox()
         self.saved.setMinimumWidth(134)
@@ -286,6 +458,7 @@ class TestsPage(W.QWidget):
         root.addWidget(library)
 
         editor, layout = card()
+        layout.addWidget(text("2  编排步骤", "section"))
         self.name = W.QLineEdit()
         self.name.setMaxLength(60)
         self.name.setPlaceholderText("输入用例名称")
@@ -293,6 +466,7 @@ class TestsPage(W.QWidget):
         self.name.textChanged.connect(self.refresh)
         self.repeat = integer(1, 20, 1, " 次")
         self.repeat.setAccessibleName("循环次数")
+        self.repeat.valueChanged.connect(self.refresh)
         form = W.QHBoxLayout()
         form.setSpacing(7)
         form.addWidget(text("用例名称", "muted"))
@@ -318,20 +492,25 @@ class TestsPage(W.QWidget):
         layout.addWidget(self.table, 1)
         self.table.currentCellChanged.connect(lambda: self.refresh())
         self.add = action("添加步骤", self._add)
+        self.duplicate = action("复制步骤", self._duplicate_step)
         self.up = action("↑ 上移", lambda: self._move(-1))
         self.down = action("↓ 下移", lambda: self._move(1))
         self.remove = action("删除步骤", self._remove)
-        self.save = action("保存用例", self._save)
-        layout.addLayout(controls(self.add, self.up, self.down, self.remove, None, self.save))
-        layout.addWidget(line())
-        self.run_hint = text("", "muted")
-        self.run_hint.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Preferred)
-        self.run = action("运行用例", self._run, "primary")
-        run_row = W.QHBoxLayout()
-        run_row.addWidget(self.run_hint, 1)
-        run_row.addWidget(self.run)
-        layout.addLayout(run_row)
+        layout.addLayout(controls(self.add, self.duplicate, self.up, self.down, self.remove, None))
         root.addWidget(editor, 1)
+
+        execution, layout = card()
+        self.totals = text("", "muted")
+        layout.addLayout(controls(text("3  保存与运行", "section"), None, self.totals))
+        self.run_hint = text("", "muted")
+        self.run_hint.setWordWrap(True)
+        layout.addWidget(self.run_hint)
+        self.save = action("保存用例", self._save)
+        self.save_copy = action("另存为", self._save_copy)
+        self.run_step = action("试跑选中步", self._run_selected)
+        self.run = action("运行完整用例", self._run, "primary")
+        layout.addLayout(controls(self.save, self.save_copy, None, self.run_step, self.run))
+        root.addWidget(execution)
         self.presets.setCurrentIndex(len(PRESETS) - 1)
         self._reload_saved()
         self._load(PRESETS[-1])
@@ -341,8 +520,10 @@ class TestsPage(W.QWidget):
         for row in range(self.table.rowCount()):
             mode, gait, speed, duration = (self.table.cellWidget(row, i) for i in range(1, 5))
             key = mode.currentData()
-            result.append((key, speed.value() if key == "walk" else 0.0,
-                           duration.value(), gait.currentData() if key == "walk" else "straight"))
+            entry = (key, speed.value() if key == "walk" else 0.0,
+                     duration.value(), gait.currentData() if key == "walk" else "straight")
+            args = mode.property("sdkArgs") if key == mode.property("sdkMode") else None
+            result.append(entry + (tuple(args),) if args else entry)
         return result
 
     def _snapshot(self):
@@ -361,13 +542,19 @@ class TestsPage(W.QWidget):
         self.table.blockSignals(True)
         try:
             self.table.setRowCount(0)
-            for i, (key, speed, duration, gait) in enumerate(rows):
+            for i, (key, speed, duration, gait, *sdk_args) in enumerate(rows):
                 self.table.insertRow(i)
                 self.table.setRowHeight(i, round(36 * self._ui_scale))
                 index = W.QTableWidgetItem(str(i + 1))
                 index.setTextAlignment(C.Qt.AlignCenter)
                 self.table.setItem(i, 0, index)
-                mode, gait_field = combo(MODES), combo({None: "—", **GAITS})
+                mode, gait_field = combo({mode_key: label for mode_key, label in MODES.items()
+                                         if mode_key not in GO2_ACTIONS and mode_key not in PENDING_MODES}), combo({None: "—", **GAITS})
+                if mode.findData(key) < 0:
+                    mode.addItem(MODES[key], key)
+                if sdk_args:
+                    mode.setProperty("sdkMode", key)
+                    mode.setProperty("sdkArgs", tuple(sdk_args[0]))
                 gait_field.model().item(0).setEnabled(False)
                 mode.setCurrentIndex(mode.findData(key))
                 gait_field.setCurrentIndex(gait_field.findData(gait) if key == "walk" else 0)
@@ -376,12 +563,17 @@ class TestsPage(W.QWidget):
                 mode.currentIndexChanged.connect(
                     lambda _, field=mode, ga=gait_field, sp=rate: self._mode_changed(field, ga, sp)
                 )
+                mode.currentIndexChanged.connect(self.refresh)
+                gait_field.currentIndexChanged.connect(self.refresh)
+                rate.setToolTip("平移速度用 m/s，原地转向角速度用 rad/s。")
                 for col, (title, widget) in enumerate((
                     ("运动模式", mode), ("步态", gait_field), ("速度", rate),
                     ("持续时间", integer(1, 600, duration)),
                 ), 1):
                     widget.setAccessibleName(f"第 {i + 1} 步{title}")
                     self.table.setCellWidget(i, col, widget)
+                    if isinstance(widget, W.QAbstractSpinBox):
+                        widget.valueChanged.connect(self.refresh)
                 self.table.item(i, 0).setToolTip("选中步骤后可上移、下移或删除")
             if rows:
                 self.table.selectRow(max(0, min(selected, len(rows) - 1)))
@@ -416,7 +608,7 @@ class TestsPage(W.QWidget):
         self.saved_name = case.name if saved else None
         self.name.setText(case.name)
         self.repeat.setValue(case.repeat)
-        self._set_rows([(s.mode, s.speed, s.duration, s.gait) for s in case.steps])
+        self._set_rows([(s.mode, s.speed, s.duration, s.gait, s.sdk_args) for s in case.steps])
         self.baseline = self._snapshot()
 
     def _reload_saved(self, select=None):
@@ -448,6 +640,13 @@ class TestsPage(W.QWidget):
         self._set_rows(rows + [("stand", 0, 3, "straight")], len(rows))
         self.table.scrollToBottom()
 
+    def _duplicate_step(self):
+        row = self.table.currentRow()
+        rows = self._values()
+        if 0 <= row < len(rows) < 30:
+            rows.insert(row + 1, rows[row])
+            self._set_rows(rows, row + 1)
+
     def _move(self, offset):
         row = self.table.currentRow()
         dest = row + offset
@@ -464,13 +663,23 @@ class TestsPage(W.QWidget):
             self._set_rows(rows, row)
 
     def _save(self):
+        self._save_case(self.saved_name)
+
+    def _save_copy(self):
+        name, accepted = W.QInputDialog.getText(self, "另存为", "新用例名称", text=self.name.text().strip() + " 副本")
+        if accepted:
+            self._save_case(None, name.strip())
+
+    def _save_case(self, previous_name, name=None):
         try:
-            case = self._scenario()
-            self.store.save(case, self.saved_name)
+            current, rows, repeat = self._snapshot()
+            case = Scenario(current if name is None else name, tuple(Step(*row) for row in rows), repeat)
+            self.store.save(case, previous_name)
         except (ValueError, OSError) as exc:
             warn(self, "保存失败", str(exc))
             return
         self.saved_name = case.name
+        self.name.setText(case.name)
         self.baseline = self._snapshot()
         self._reload_saved(case.name)
         self.session.record("用例", f"已保存「{case.name}」")
@@ -495,8 +704,29 @@ class TestsPage(W.QWidget):
         except ValueError as exc:
             warn(self, "无法运行用例", str(exc))
 
+    def _run_selected(self):
+        row = self.table.currentRow()
+        if row < 0:
+            return
+        try:
+            step = Step(*self._values()[row])
+            self.session.start_case(Scenario(f"试跑第 {row + 1} 步", (step,)))
+        except ValueError as exc:
+            warn(self, "无法试跑步骤", str(exc))
+
+    def _compatibility_error(self, rows):
+        for i, row in enumerate(rows, 1):
+            try:
+                step = Step(*row)
+                validate_runnable_step(self.session.transport, step)
+                if not self.session.runner.can_sequence(step):
+                    raise ValueError("此动作仅提供 SDK 应答，请在控制页单独发送。")
+            except ValueError as exc:
+                return f"第 {i} 步：{exc}"
+        return ""
+
     def refresh(self):
-        if not hasattr(self, "run"):
+        if not hasattr(self, "run") or self.table.signalsBlocked():
             return
         runner = self.session.runner
         active = runner.active
@@ -510,17 +740,31 @@ class TestsPage(W.QWidget):
         self.load_saved.setEnabled(not active and self.saved.count() > 0)
         self.delete_saved.setEnabled(not active and self.saved.count() > 0 and not self.store_error)
         self.add.setEnabled(not active and count < 30)
+        self.duplicate.setEnabled(not active and 0 <= row < count < 30)
         self.remove.setEnabled(not active and row >= 0 and count > 1)
         self.up.setEnabled(not active and row > 0)
         self.down.setEnabled(not active and 0 <= row < count - 1)
         name_ready = bool(self.name.text().strip())
         self.save.setEnabled(not active and name_ready and not self.store_error)
-        ready = name_ready and self.session.can_start()
+        self.save.setText("保存修改" if self.saved_name else "保存用例")
+        self.save_copy.setEnabled(not active and count > 0 and not self.store_error)
+        rows = self._values()
+        repeat = self.repeat.value()
+        self.totals.setText(f"{count} 步 × {repeat} 轮 · 净运行 {sum(step[2] for step in rows) * repeat} s")
+        incompatibility = self._compatibility_error(rows)
+        selected_ok = 0 <= row < count and not self._compatibility_error((rows[row],))
+        may_run = self.session.can_start()
+        self.run_step.setEnabled(may_run and selected_ok)
+        ready = name_ready and may_run and not incompatibility
         self.run.setEnabled(ready)
         if active:
             hint = "执行中"
         elif runner.stop_unconfirmed:
             hint = "停止状态未确认"
+        elif runner.emergency_latched:
+            hint = "急停锁定中。确认停止后，在顶部解除急停。"
+        elif incompatibility:
+            hint = incompatibility
         elif not name_ready:
             hint = "请输入用例名称"
         elif ready:

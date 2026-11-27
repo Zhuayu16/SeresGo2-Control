@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from journal import Journal
-from motion_control import Runner, Step
+from motion_control import Runner, Scenario, Step
 from project_inputs import enabled_channels, temperatures
 from sdk_transport import SDKTransport, bridge_command
 
@@ -15,31 +15,55 @@ MOCK_BRIDGE = r'''
 import sys
 print("S2 HELLO 1 " + sys.argv[1], flush=True)
 velocity = 0
+lateral = 0
+yaw = 0
+damp = False
+pose = 1
 for line in sys.stdin.buffer:
     if line.endswith(b"\r\n"):
         raise ValueError("bridge protocol expects LF")
     command = line.decode("ascii").split()
+    if command[0] == "DAMP":
+        damp = True
+        velocity = 0
+        print("S2 ACK " + command[1] + " 0", flush=True)
+        continue
+    if command[0] == "SPORT":
+        assert command[2] in ("Hello", "Sit")
+        assert not velocity and not lateral
+        if command[2] == "Sit":
+            pose = 10
+        print("S2 ACK " + command[1] + " 0", flush=True)
+        continue
     if command[0] == "MOVE":
         velocity = float(command[2])
         print("S2 ACK " + command[1] + " 0", flush=True)
         continue
+    if command[0] == "MOVE_GAIT":
+        assert command[2] == "left"
+        lateral = float(command[3])
+        print("S2 ACK " + command[1] + " 0", flush=True)
+        continue
     if command[0] == "STOP":
         velocity = 0
+        lateral = 0
         print("S2 ACK " + command[1] + " 0", flush=True)
         continue
     if command[0] == "PING":
         print("S2 L 67 29 1.2 " + " ".join(f"{i+40} -1.23 0.4 0.2 0" for i in range(12)), flush=True)
-        state = [3 if velocity else 1, 1 if velocity else 0, 0, 0.33, 0]
-        state += [0, 0, 0.33, velocity, 0, 0]
+        moving = bool(velocity or lateral or yaw)
+        state = [7 if damp else 3 if moving else pose, int(moving), 0, 0.33, yaw]
+        state += [0, 0, 0.33, velocity, lateral, 0]
         state += [0] * 9 + [12, 13, 14, 15]
         print("S2 S " + " ".join(map(str, state)), flush=True)
 '''
 
 
 class SDKTransportTests(unittest.TestCase):
-    def start_bridge(self, control):
+    def start_bridge(self, control, damp=False, sport=False):
+        mode = "control" if control else "readonly"
         transport = SDKTransport([sys.executable, "-u", "-c", MOCK_BRIDGE,
-                                  "control" if control else "readonly"], control)
+                                  mode + (" DAMP" if damp else "") + (" SPORT" if sport else "")], control)
         self.addCleanup(transport.close)
         return transport, Runner(transport)
 
@@ -87,6 +111,61 @@ class SDKTransportTests(unittest.TestCase):
             bridge_command("operator@host", "/opt/bridge;pwd", "eth0", False)
         with self.assertRaises(ValueError):
             bridge_command("-oProxyCommand=whoami", "/opt/bridge", "eth0", False)
+
+    def test_damp_waits_for_mode_feedback_and_requires_bridge_support(self):
+        old, runner = self.start_bridge(True)
+        self.wait_until(runner, lambda: runner.state is not None)
+        old.enabled = True
+        with self.assertRaisesRegex(ValueError, "当前桥接不支持阻尼"):
+            runner.switch(Step("damp", 0, 1), time.monotonic())
+        transport, runner = self.start_bridge(True, damp=True)
+        self.wait_until(runner, lambda: runner.state is not None)
+        transport.enabled = True
+        runner.switch(Step("damp", 0, 1), time.monotonic())
+        self.assertEqual(runner.phase, "waiting")
+        self.wait_until(runner, lambda: runner.phase == "switched")
+        self.assertEqual(runner.state.telemetry.mode, 7)
+        self.assertTrue(runner.state.stopped)
+
+    def test_sport_ack_only_action_waits_for_operator_stop(self):
+        transport, runner = self.start_bridge(True, sport=True)
+        self.wait_until(runner, lambda: runner.state is not None)
+        transport.enabled = True
+        runner.switch(Step("hello", 0, 1), time.monotonic())
+        self.wait_until(runner, lambda: runner.phase == "observing")
+        self.assertFalse(runner.can_start(time.monotonic()))
+        self.assertIsNone(runner.state.applied_command)
+        runner.cancel(time.monotonic())
+        self.wait_until(runner, lambda: runner.phase == "cancelled")
+
+    def test_sport_sit_waits_for_measured_mode(self):
+        transport, runner = self.start_bridge(True, sport=True)
+        self.wait_until(runner, lambda: runner.state is not None)
+        transport.enabled = True
+        runner.switch(Step("sit", 0, 1), time.monotonic())
+        self.assertEqual(runner.phase, "waiting")
+        self.wait_until(runner, lambda: runner.phase == "switched")
+        self.assertEqual(runner.state.mode, "sit")
+
+    def test_lateral_motion_uses_directional_feedback(self):
+        transport, runner = self.start_bridge(True, sport=True)
+        self.wait_until(runner, lambda: runner.state is not None)
+        transport.enabled = True
+        step = Step("walk", 0.2, 1, "left")
+        self.assertFalse(transport._matches_walk(step, 3, 1, (0, -0.2, 0), 0, 0))
+        runner.switch(step, time.monotonic())
+        self.wait_until(runner, lambda: runner.phase == "switched")
+        self.assertEqual(runner.state.gait, "left")
+
+    def test_sequence_stops_and_waits_for_feedback_before_sitting(self):
+        transport, runner = self.start_bridge(True, sport=True)
+        self.wait_until(runner, lambda: runner.state is not None)
+        transport.enabled = True
+        steps = (Step("walk", 0.2, 1, "left"), Step("sit", 0, 1))
+        runner.start(Scenario("左移后坐下", steps), time.monotonic())
+        self.wait_until(runner, lambda: runner.phase == "running" and runner.index == 1)
+        self.assertEqual(runner.state.mode, "sit")
+        self.assertTrue(any("切换工况前停止步态，已确认设备停止" in entry for _, entry in runner.events))
 
 
 class InputAndJournalTests(unittest.TestCase):

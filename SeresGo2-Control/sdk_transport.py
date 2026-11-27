@@ -4,19 +4,29 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass, replace
-from math import degrees, hypot, isfinite
+from math import cos, degrees, hypot, isfinite, sin
 from pathlib import PurePosixPath
 from queue import Empty, PriorityQueue, SimpleQueue
 from threading import Event, Lock, Thread
 from time import monotonic
 
-from motion_control import MotorFeedback, RobotState
+from motion_control import CONFIRMED_GO2_MODES, GO2_ACTIONS, MotorFeedback, RobotState
 
 SDK_JOINTS = tuple(f"{leg}_{axis}_joint" for leg in ("FR", "FL", "RR", "RL")
                    for axis in ("hip", "thigh", "calf"))
-SDK_MODES = {0: "idle", 1: "stand", 2: "pose", 3: "walk", 5: "lie", 6: "lock",
-             7: "damp", 8: "recovery", 10: "sit"}
+SDK_MODES = {0: "idle", 2: "pose", 3: "walk", 6: "lock",
+             **{code: mode for mode, code in CONFIRMED_GO2_MODES.items()}}
 MAX_GO2_SPEED = 0.5
+DAMP_MODE = 7
+MOVEMENT = {
+    "straight": (1, 0, 0), "reverse": (-1, 0, 0), "left": (0, 1, 0), "right": (0, -1, 0),
+    "yaw_left": (0, 0, 1), "yaw_right": (0, 0, -1), "turn": (1, 0, 1),
+    "fast": (1, 0, 0), "trot": (1, 0, 0), "static_walk": (1, 0, 0), "economic": (1, 0, 0),
+}
+VERBS = {
+    "crouch": "StandDown", "sit": "Sit", "balance": "BalanceStand", "recover": "RecoveryStand",
+    **{mode: api for mode, (_, api) in GO2_ACTIONS.items()},
+}
 STREAM_TIMEOUT = 0.65
 TOKEN = re.compile(r"[A-Za-z0-9_@.:-]+\Z")
 
@@ -67,6 +77,8 @@ class SDKTransport:
         self.argv = argv
         self._closed = Event()
         self._hello = False
+        self.supports_damp = False
+        self.supports_sport = False
         self._queue = PriorityQueue(maxsize=24)
         self._events = SimpleQueue()
         self._lock = Lock()
@@ -78,6 +90,7 @@ class SDKTransport:
         self._pending = None
         self._ack = 0
         self._confirmed = None
+        self._applied_step = None
         self._stationary = 0
         self._next_ping = 0.0
         self._frame_error = False
@@ -143,10 +156,30 @@ class SDKTransport:
             yield self._events.get_nowait()
 
     def validate_step(self, step):
-        if step.mode == "stand" or (step.mode == "walk" and step.gait == "straight"
-                                     and step.speed <= MAX_GO2_SPEED):
+        if step.mode == "damp":
+            if not self.supports_damp:
+                raise ValueError("当前桥接不支持阻尼，请更新 Linux 桥接程序。")
             return
-        raise ValueError("真机工况支持站立和直行（0.01–0.50 m/s）")
+        if step.mode == "stand":
+            return
+        if step.mode == "walk":
+            if step.gait in MOVEMENT and step.speed <= MAX_GO2_SPEED and (
+                step.gait == "straight" or self.supports_sport
+            ):
+                return
+            raise ValueError("真机行走需使用桥接支持的步态，速度参数须在 0.01–0.50 范围内。")
+        if step.mode in VERBS:
+            if self.supports_sport:
+                return
+            raise ValueError("当前桥接不支持此动作，请更新 Linux 桥接程序。")
+        raise ValueError("Go2 SDK2 没有此工况对应的独立接口。")
+
+    def can_sequence(self, step):
+        return step.mode in ("stand", "walk", "damp", "crouch", "sit", "balance", "recover")
+
+    @staticmethod
+    def requires_stationary(step):
+        return step.mode not in ("stand", "walk")
 
     def _enqueue(self, line, priority):
         if self._closed.is_set() or self._queue.full():
@@ -182,8 +215,17 @@ class SDKTransport:
         if not self.enabled or not self.healthy(now):
             raise OSError("真机控制未授权，或高层/低层反馈不完整")
         with self._lock:
+            if self.requires_stationary(step) and (self._state is None or not self._state.stopped):
+                raise ValueError("请先确认设备静止，再发送动作指令。")
             self._set_pending(command_id, step)
-        line = f"MOVE {command_id} {step.speed:.6f}" if step.mode == "walk" else f"STAND {command_id}"
+        if step.mode == "walk":
+            line = (f"MOVE_GAIT {command_id} {step.gait} {step.speed:.6f}" if self.supports_sport
+                    else f"MOVE {command_id} {step.speed:.6f}")
+        elif step.mode in ("stand", "damp"):
+            line = f"{'STAND' if step.mode == 'stand' else 'DAMP'} {command_id}"
+        else:
+            args = " ".join(f"{value:.6g}" for value in step.sdk_args)
+            line = f"SPORT {command_id} {VERBS[step.mode]} {args}".rstrip()
         self._enqueue(line, 1)
 
     def stop(self, command_id, now):
@@ -203,6 +245,7 @@ class SDKTransport:
         self._pending = (command_id, step)
         self._ack = self._stationary = 0
         self._confirmed = None
+        self._applied_step = None
 
     def _frame(self, line, now):
         if not line.startswith("S2 "):
@@ -216,7 +259,9 @@ class SDKTransport:
         with self._lock:
             if kind == "HELLO":
                 mode = "control" if self.control else "readonly"
-                self._hello = payload == ["1", mode]
+                self._hello = payload[:2] == ["1", mode]
+                self.supports_damp = self._hello and self.control and "DAMP" in payload[2:]
+                self.supports_sport = self._hello and "SPORT" in payload[2:]
                 if not self._hello:
                     raise ValueError("SDK2 桥接版本或权限不匹配")
                 self._events.put(("通信", "SDK2 握手成功，等待 DDS 状态"))
@@ -231,6 +276,10 @@ class SDKTransport:
                     self._ack = command_id if code == 0 else 0
                     self._events.put(("指令" if code == 0 else "异常",
                                       f"SDK2 指令 #{command_id} 返回 {code}"))
+            elif self._hello and kind == "VALUE" and len(payload) == 3:
+                command_id, key, value = payload
+                if key == "auto_recover" and value in ("0", "1"):
+                    self._events.put(("反馈", f"SDK2 #{int(command_id)} 自动恢复：{'开启' if value == '1' else '关闭'}"))
 
     @staticmethod
     def _parse_low(payload, now):
@@ -258,23 +307,54 @@ class SDKTransport:
                 matches = stopped
             elif step.mode == "stand":
                 matches = stopped and mode in (0, 1, 6) and height >= 0.22
+            elif step.mode in CONFIRMED_GO2_MODES and self.can_sequence(step):
+                matches = not fault and stopped and mode == CONFIRMED_GO2_MODES[step.mode]
+            elif step.mode == "walk":
+                matches = not fault and self._matches_walk(step, mode, gait, velocity, attitude[2], yaw)
             else:
-                matches = (not fault and mode == 3 and not stopped
-                           and abs(speed - step.speed) <= max(0.01, 0.15 * step.speed))
+                matches = False
             self._stationary = self._stationary + 1 if matches else 0
             if self._stationary >= 3:
                 self._confirmed = command
+                self._applied_step = step
                 self._pending = None
-        if stopped and mode in (0, 1, 6) and height >= 0.22:
+        applied = self._applied_step
+        if stopped and mode in (0, 1, 6) and height >= 0.22 and not (applied and applied.mode == "balance"):
             active_mode = "stand"
+        applied_gait = "straight"
+        if applied and applied.mode == "walk":
+            applied_gait = (applied.gait if self._matches_walk(applied, mode, gait, velocity, attitude[2], yaw)
+                            else "unknown")
         if not fresh_low and self.enabled:
             fault = fault or "Go2 低层反馈超时"
         self._sequence += 1
         self._state = RobotState(
             self._sequence, now, active_mode, "已停止" if stopped else "运动反馈", speed,
             tuple(position), tuple(map(degrees, attitude)), stopped, self._confirmed, fault,
+            gait=applied_gait,
             motors=self._motors if fresh_low else (),
             telemetry=LiveStatus(int(mode), int(gait), height, tuple(velocity), yaw, tuple(data[9:12]),
                                  tuple(data[12:15]), tuple(map(int, data[15:])),
                                  self._battery if fresh_low else (None,) * 3),
+            accepted_command=self._ack or None,
         )
+
+    @staticmethod
+    def _matches_walk(step, mode, gait, velocity, heading, yaw):
+        if mode != 3 or gait not in (1, 2, 9):
+            return False
+        speed = hypot(*velocity[:2])
+        tolerance = max(0.01, 0.15 * step.speed)
+        if step.gait in ("yaw_left", "yaw_right"):
+            sign = MOVEMENT[step.gait][2]
+            return speed <= 0.05 and abs(sign * yaw - step.speed) <= tolerance
+        if step.gait == "turn" and abs(yaw - step.speed) > tolerance:
+            return False
+        if step.gait in ("fast", "trot") and gait not in (1, 2):
+            return False
+        vx, vy = velocity[:2]
+        longitudinal = cos(heading) * vx + sin(heading) * vy
+        lateral = -sin(heading) * vx + cos(heading) * vy
+        target_x, target_y, _ = MOVEMENT[step.gait]
+        return (abs(longitudinal - target_x * step.speed) <= tolerance
+                and abs(lateral - target_y * step.speed) <= tolerance)
