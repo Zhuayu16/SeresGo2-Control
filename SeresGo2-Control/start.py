@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic
 
+from qtpy import API_NAME
 from qtpy import QtCore as C
 from qtpy import QtGui as G
 from qtpy import QtWidgets as W
@@ -34,7 +35,9 @@ from sdk_transport import SDKTransport
 PAGES = {
     "overview": "设备总览", "telemetry": "实时遥测", "robot": "机器狗控制",
     "tests": "测试管理", "devices": "设备连接", "logs": "运行日志",
+    "thermal": "热管理监控",
 }
+ROBOT_PAGES = {"robot": "运动控制", **{key: PAGES[key] for key in ("tests", "devices", "logs")}}
 PHASES = {
     "ready": "就绪", "waiting": "等待工况反馈", "running": "用例执行中", "stopping": "等待停止反馈",
     "switched": "工况已确认", "done": "用例已完成", "cancelled": "已停止", "failed": "执行异常",
@@ -315,6 +318,8 @@ class MainWindow(W.QMainWindow):
         self._ui_language = "zh"
         self._active_page = None
         self._ui_scale = 1
+        self.data_directory = store_path.parent
+        self.thermal_monitor = None
         journal = None
         journal_error = ""
         try:
@@ -335,11 +340,20 @@ class MainWindow(W.QMainWindow):
         self.tests = TestsPage(self.session, store, store_error)
         self.inspector = Inspector()
         self.telemetry = TelemetryPage()
-        self.devices = DevicesPage(self.session)
+        self.devices = DevicesPage(self.session, self._thermal_owns_input)
         self.logs = LogPage(journal, journal_error)
+        self.thermal_page = W.QWidget()
+        self.thermal_layout = W.QVBoxLayout(self.thermal_page)
+        self.thermal_layout.setContentsMargins(0, 0, 0, 0)
+        self.thermal_hint = text("正在加载热管理监控…", "muted")
+        self.thermal_hint.setWordWrap(True)
+        self.thermal_layout.addWidget(self.thermal_hint)
+        self.thermal_retry = action("重新加载", self._load_thermal)
+        self.thermal_layout.addWidget(self.thermal_retry, 0, C.Qt.AlignLeft)
+        self.thermal_retry.hide()
         self._log_dirty = True
         self.pages = {"overview": self.overview, "telemetry": self.telemetry, "robot": self.manual,
-                      "tests": self.tests, "devices": self.devices, "logs": self.logs}
+                      "tests": self.tests, "devices": self.devices, "logs": self.logs, "thermal": self.thermal_page}
         self.stack = W.QStackedWidget()
         self.stack.setMinimumWidth(482)
         for page in self.pages.values():
@@ -367,6 +381,31 @@ class MainWindow(W.QMainWindow):
         scroll.setWidgetResizable(True)
         scroll.setWidget(body)
         return scroll
+
+    def _thermal_owns_input(self, kind):
+        return self.thermal_monitor is not None and self.thermal_monitor.owns_input(kind)
+
+    def _load_thermal(self):
+        if self.thermal_monitor is not None:
+            return
+        try:
+            if API_NAME != "PySide6":
+                raise RuntimeError("热管理监控需要 PySide6，请使用项目的 PySide6 环境启动。")
+            from saidog.UI_main import ThermalMonitor
+
+            monitor = ThermalMonitor.from_config(self.data_directory, self.devices.input_active)
+        except (ImportError, OSError, ValueError, RuntimeError) as exc:
+            self.thermal_hint.setText(f"热管理监控加载失败\n{exc}")
+            self.thermal_retry.show()
+            self.session.record("热管理", "模块加载失败", str(exc))
+            return
+        self.thermal_monitor = monitor
+        monitor.apply_colors(PALETTES[self._theme_name])
+        self.thermal_hint.hide()
+        self.thermal_retry.hide()
+        self.thermal_layout.addWidget(monitor)
+        monitor.status_message.connect(lambda message: self.session.record("热管理", message))
+        monitor.shutdown_finished.connect(self.close, C.Qt.QueuedConnection)
 
     def _build_layout(self):
         shell = W.QWidget()
@@ -472,11 +511,25 @@ class MainWindow(W.QMainWindow):
         layout.addWidget(text("工作区", "small"))
         self.navigator = {}
         self.navigation_group = W.QButtonGroup(self)
+        self.robot_menu = W.QWidget()
+        children = W.QVBoxLayout(self.robot_menu)
+        children.setContentsMargins(14, 0, 0, 0)
+        children.setSpacing(4)
         for key, title in PAGES.items():
+            if key == "robot":
+                self.robot_section = action(title, self._toggle_robot_menu, "nav")
+                self.robot_section.setCheckable(True)
+                self.robot_section.setMinimumHeight(36)
+                self.robot_section.setAccessibleName(title)
+                layout.addWidget(self.robot_section)
+                layout.addWidget(self.robot_menu)
+                self.robot_menu.hide()
+            destination = children if key in ROBOT_PAGES else layout
+            title = ROBOT_PAGES.get(key, title)
             item = action(title, lambda _, page=key: self.go_to(page), "nav")
             item.setCheckable(True)
             item.setMinimumHeight(36)
-            layout.addWidget(item)
+            destination.addWidget(item)
             self.navigation_group.addButton(item)
             self.navigator[key] = item
         layout.addSpacing(7)
@@ -489,6 +542,12 @@ class MainWindow(W.QMainWindow):
         layout.addWidget(device)
         layout.addStretch(1)
         return side
+
+    def _toggle_robot_menu(self, expanded):
+        self.robot_menu.setVisible(expanded)
+        self._update_nav_icons()
+        if expanded and self._active_page not in ROBOT_PAGES:
+            self.go_to("robot")
 
     def _footer(self):
         bar = W.QFrame()
@@ -507,6 +566,8 @@ class MainWindow(W.QMainWindow):
         self._theme_name = name
         colors = PALETTES[name]
         self.setStyleSheet(theme(colors, self._ui_scale))
+        if self.thermal_monitor is not None:
+            self.thermal_monitor.apply_colors(colors)
         self.manual.set_ui_scale(self._ui_scale)
         self.overview.apply_colors(colors)
         self.manual.robot.set_colors(colors)
@@ -524,7 +585,10 @@ class MainWindow(W.QMainWindow):
         size = round(19 * self._ui_scale)
         for key, item in self.navigator.items():
             item.setIconSize(C.QSize(size, size))
-            item.setIcon(icon(key, colors["bright"] if key == self._active_page else colors["muted"], size))
+            item.setIcon(icon("telemetry" if key == "thermal" else key,
+                              colors["bright"] if key == self._active_page else colors["muted"], size))
+        arrow = W.QStyle.SP_ArrowDown if self.robot_section.isChecked() else W.QStyle.SP_ArrowRight
+        self.robot_section.setIcon(self.style().standardIcon(arrow))
 
     def _connection_action(self):
         transport = self.session.transport
@@ -546,6 +610,7 @@ class MainWindow(W.QMainWindow):
         self._ui_language = "en" if self._ui_language == "zh" else "zh"
         self.language_btn.setText("中文" if self._ui_language == "en" else "English")
         translate_widgets(self, self._ui_language)
+        self._update_page_path()
         self._refresh()
 
     def _mark_logs_dirty(self, *_):
@@ -557,14 +622,24 @@ class MainWindow(W.QMainWindow):
 
     def go_to(self, key):
         self._active_page = key
+        if key in ROBOT_PAGES:
+            self.robot_section.setChecked(True)
+            self.robot_menu.show()
         self.navigator[key].setChecked(True)
-        self.path.setText(PAGES[key])
+        self._update_page_path()
         if key == "logs":
             self._log_dirty = True
         self.stack.setCurrentIndex(tuple(self.pages).index(key))
         self.inspector.setVisible(key in ("overview", "robot", "tests"))
+        if key == "thermal":
+            self._load_thermal()
         self._update_nav_icons()
         self._refresh()
+
+    def _update_page_path(self):
+        key = self._active_page
+        titles = ("机器狗控制", ROBOT_PAGES[key]) if key in ROBOT_PAGES else (PAGES[key],)
+        self.path.setText(" / ".join(display(title, self._ui_language) for title in titles))
 
     def _refresh(self):
         state = self.session.state
@@ -609,6 +684,12 @@ class MainWindow(W.QMainWindow):
                 self._leave = False
 
     def closeEvent(self, event):
+        if self.thermal_monitor is not None and self.thermal_monitor.closing:
+            if not self.thermal_monitor.shutdown_complete:
+                event.ignore()
+                return
+            self._finish_close(event)
+            return
         if self._close_dialog_open:
             event.ignore()
             return
@@ -635,6 +716,15 @@ class MainWindow(W.QMainWindow):
         self.session.record("系统", "关闭控制台")
         self.inspector.log.clear()
         self.devices.close_readers()
+        if self.thermal_monitor is not None and not self.thermal_monitor.stop_on_quit():
+            # 运动停止确认已完成，禁止清理期间下发新任务。
+            self.centralWidget().setEnabled(False)
+            self.footer_phase.setText("正在停止热管理采集…")
+            event.ignore()
+            return
+        self._finish_close(event)
+
+    def _finish_close(self, event):
         if isinstance(self.session.transport, SDKTransport):
             self.session.transport.close()
         super().closeEvent(event)

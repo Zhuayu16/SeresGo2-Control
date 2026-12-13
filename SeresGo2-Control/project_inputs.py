@@ -99,6 +99,7 @@ def qt_serial_query(serial, command):
 class InputReader:
     def __init__(self, kind, *args):
         self.kind = kind
+        self.port = args[1] if kind == "UDP" else None
         self.stop = Event()
         self.sample = None
         self.status = "正在打开…"

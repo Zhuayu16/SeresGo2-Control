@@ -14,6 +14,9 @@ GO2  /  测试与采集|GO2 / Test and Acquisition
 设备总览|Overview
 实时遥测|Telemetry
 机器狗控制|Robot Control
+运动控制|Motion Control
+热管理监控|Thermal Monitoring
+重新加载|Reload
 测试管理|Tests
 设备连接|Connections
 运行日志|Logs
@@ -347,8 +350,7 @@ def translate_widgets(window, language, active_page=None):
 
     apply(window, "languageWindowTitle", window.windowTitle, window.setWindowTitle)
     for root in dict.fromkeys(roots):
-        for widget in root.findChildren((W.QLabel, W.QAbstractButton, W.QLineEdit, W.QSpinBox,
-                                         W.QTabWidget, W.QComboBox, W.QTableWidget)):
+        for widget in root.findChildren(W.QWidget):
             if isinstance(widget, (W.QLabel, W.QAbstractButton)):
                 apply(widget, "languageText", widget.text, widget.setText)
             if isinstance(widget, W.QLineEdit):

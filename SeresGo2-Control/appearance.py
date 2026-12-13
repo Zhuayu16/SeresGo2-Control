@@ -31,6 +31,12 @@ def theme(p, scale=1):
     stylesheet = Template("""
     QWidget { color: $ink; font-family: "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif; font-size: 13px; }
     QMainWindow, QWidget#content, QStackedWidget, QWidget#scrollBody { background: $base; }
+    QWidget#thermalReadings { background: $base; }
+    QWidget#thermalMonitor QGroupBox { background: $panel; border: 1px solid $line;
+        border-radius: 6px; margin-top: 10px; padding-top: 4px; }
+    QWidget#thermalMonitor QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left;
+        left: 8px; padding: 0 4px; color: $muted; }
+    QWidget#thermalMonitor QPushButton:checked:enabled { background: $selected; border-color: $blue; }
     QFrame#top, QFrame#side, QFrame#foot { background: $bar; }
     QFrame#top { border-bottom: 1px solid $line; }
     QFrame#side { border-right: 1px solid $line; }

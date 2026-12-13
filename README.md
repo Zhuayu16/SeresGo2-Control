@@ -1,6 +1,6 @@
 <h1 align="center">SERES Go2 四足机器狗测试控制台</h1>
 
-<p align="center">Unitree Go2 的 Windows 上位机，集成三维预览、运动控制、工况编排、实时采集和日志追溯。</p>
+<p align="center">Unitree Go2 的 Windows 上位机，集成三维预览、运动控制、工况编排、热管理监控和运行日志。</p>
 
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
@@ -25,9 +25,9 @@ $env:QT_API = 'pyside6'
 python .\SeresGo2-Control\start.py
 ```
 
-已有 Conda 环境包含 PyQt5、QtPy 和 NumPy 时，激活该环境，把 `QT_API` 设为 `pyqt5` 即可直接运行最后一行。已有单文件 EXE 时可双击启动；源码打包命令见下文。[开发与打包](#开发与打包)
+热管理监控使用 PySide6 环境。已有 Conda 环境包含 PyQt5、QtPy 和 NumPy 时，可将 `QT_API` 设为 `pyqt5` 使用运动控制和遥测功能。
 
-启动后打开「测试管理」，选择「直立 → 行走 → 待机」，点击「载入预设」和「运行完整用例」。右侧显示当前步次、进度以及指令与反馈记录。也可在「机器狗控制」单独选择工况，点击「发送指令」。
+启动后展开「机器狗控制」，进入「测试管理」。选择「直立 → 行走 → 待机」，点击「载入预设」和「运行完整用例」。右侧显示当前步次、进度以及指令与反馈记录。也可进入「运动控制」单独选择工况，点击「发送指令」。
 
 ## 界面与操作
 
@@ -35,12 +35,15 @@ python .\SeresGo2-Control\start.py
 | --- | --- |
 | **设备总览** | 旋转、滚转或缩放 Go2 URDF 模型，查看最近 30 秒的速度趋势。点击关节可读取电机温度、扭矩及可用的电流信息。 |
 | **实时遥测** | 查看机器人运动状态、位置、姿态、IMU、足端力原始值、电池数据和 12 路关节反馈。 |
-| **机器狗控制** | 选择方向、步态、姿态或阻尼工况。真机根据桥接能力提供交互动作和设备设置。 |
-| **测试管理** | 编排多步骤用例，设置运动模式、步态、速度、持续时间和循环次数。支持保存、试跑单步和运行完整用例。 |
-| **设备连接** | 设置 Go2 SDK2 网关、UT3200 温度仪或项目 UDP 监听。 |
-| **运行日志** | 按来源和类别查看连接、指令、反馈、异常，支持筛选与导出 CSV。右侧执行记录按本次会话展示。 |
+| **机器狗控制 / 运动控制** | 选择方向、步态、姿态或阻尼工况。真机根据桥接能力提供交互动作和设备设置。 |
+| **机器狗控制 / 测试管理** | 编排多步骤用例，设置运动模式、步态、速度、持续时间和循环次数。支持保存、试跑单步和运行完整用例。 |
+| **机器狗控制 / 设备连接** | 设置 Go2 SDK2 网关、UT3200 温度仪或项目 UDP 监听。 |
+| **机器狗控制 / 运行日志** | 按来源和类别查看连接、指令、反馈和异常，支持筛选与导出 CSV。右侧执行记录按本次会话展示。 |
+| **热管理监控** | 独立启停机器狗 UDP、UT3200 和 PRE203 热像仪采集，查看曲线和视频，保存 CSV。 |
 
 工具栏可切换中文／English 与深浅主题。软件急停会锁定本次会话的运动操作，并请求设备停止。
+
+在热管理监控中，UT3200 和热像仪可在等待连接时取消。单台设备连接失败后，其他采集和存储操作仍可继续。 [热管理设备配置](SeresGo2-Control/README.md#热管理设备)
 
 <details>
 <summary>查看测试管理界面</summary>
@@ -91,7 +94,7 @@ python -B -m unittest discover -s tests -v
 Pop-Location
 ```
 
-**生成 Windows EXE**。在 Windows x64 Python 环境中运行以下命令，已有依赖可直接复用。构建产物为 `dist\SeresGo2-Control.exe`，包含 Go2 模型、界面标识和采集脚本。 [PyInstaller 构建配置](SeresGo2-Control/SeresGo2-Control.spec)
+**生成 Windows EXE**。现有 PyQt5 打包配置适用于运动控制和遥测。热管理监控可通过上文的 PySide6 源码入口运行。在 Windows x64 Python 环境中执行以下命令生成 `dist\SeresGo2-Control.exe`。 [PyInstaller 构建配置](SeresGo2-Control/SeresGo2-Control.spec)
 
 ```powershell
 python -m pip install PyQt5 QtPy NumPy Pillow PyInstaller

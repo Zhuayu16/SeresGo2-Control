@@ -115,9 +115,10 @@ class TelemetryPage(W.QWidget):
 
 
 class DevicesPage(W.QWidget):
-    def __init__(self, session):
+    def __init__(self, session, input_guard=None):
         super().__init__()
         self.session = session
+        self.input_guard = input_guard
         self.settings = C.QSettings()
         self.readers = {}
         self.input_status = {}
@@ -220,11 +221,18 @@ class DevicesPage(W.QWidget):
                 self.session.record("设备", "本次会话运动授权已开启")
         self.session.tick()
 
+    def input_active(self, kind):
+        reader = self.readers.get(kind)
+        return reader is not None and reader.thread.is_alive() and (kind != "UDP" or reader.port == 8080)
+
     def _toggle_reader(self, kind, *args):
         reader = self.readers.get(kind)
         if reader and reader.thread.is_alive():
             reader.stop.set()
             self.session.record("设备", "停止采集请求", kind)
+            return
+        if (kind != "UDP" or args[1] == 8080) and self.input_guard and self.input_guard(kind):
+            warn(self, "设备连接", "热管理监控正在采集同一资源。请先在该页停止采集。")
             return
         self.readers[kind] = InputReader(kind, *args)
         self.input_status.pop(kind, None)

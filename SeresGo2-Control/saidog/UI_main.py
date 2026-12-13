@@ -1,0 +1,969 @@
+"""机器狗监控台。主窗口负责布局、实时读数和采集操作的结果显示。"""
+# 标准库用于时间、路径、线程、异常摘要和曲线缓存。
+# PySide6 提供控件、布局和事件机制，Matplotlib 通过 Qt 画布嵌入窗口。
+# 项目模块中，HAL 提供采集异常，BLL 管理设备快照、采集启停、CSV 存储和温度报警。
+from math import isfinite  # 判断读数是否是有效数字，0 也属于有效读数。
+import os
+from datetime import datetime
+from pathlib import Path
+from time import monotonic
+from threading import Thread
+from traceback import format_exception_only
+from collections import deque
+from PySide6.QtGui import QImage, QPixmap,QIcon
+from matplotlib import style as mpl_style
+from . import BLL_datahub_v, HAL_startup_shutdown
+from .HAL_error_queue import take_device_errors
+# Qt 画布承载 Figure，并嵌入「传感器详情」面板。
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+from matplotlib.figure import Figure
+from PySide6.QtCore import QTimer, QUrl, Qt, Signal, Slot
+from PySide6.QtWidgets import (
+    QApplication,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+    QPlainTextEdit,
+    QDialog,  # 对话框，作为「曲线显示设置」的小窗口。
+    QDialogButtonBox,  # 按钮区，负责放置「确定」「取消」并发出对应信号。
+    QCheckBox,  # 复选框。每条曲线对应一项，可以独立勾选。
+    QButtonGroup,  # 管理一组按钮
+)
+
+from .BLL_datahub_v import (
+    BLL_CSV_Start,
+    BLL_CSV_Stop,
+    BLL_GetDevicesSnapshot,
+    BLL_JSON_InitDevices,
+    BLL_StartDog,
+    BLL_StartUT3200,
+    BLL_StopDog,
+    BLL_StopUT3200,
+    BLL_ShutDowmAll,
+    BLL_CheckTemperatureSnapshot,
+    BLL_StarIRCam,
+    BLL_StopIRCam,
+)
+
+
+class _Operation(Thread):
+    """后台只执行设备操作。Qt 定时器检查完成状态，避免阻塞或回调已销毁的窗口。"""
+
+    def __init__(self, name, operation, starting=False, attempt=None):
+        super().__init__(name=f"thermal-{name}", daemon=True)
+        self.operation = operation
+        self.starting = starting
+        self.stop_after_start = False
+        self.attempt = attempt
+        self.error = None
+
+    def run(self):
+        try:
+            self.operation()
+        except Exception as error:
+            self.error = error
+        finally:
+            self.operation = None
+
+
+class ThermalMonitor(QWidget):
+    status_message = Signal(str)
+    shutdown_finished = Signal()
+    CONNECT_TIMEOUT = {"UT3200": 12, "IRCam": 5}
+    SHUTDOWN_TIMEOUT = 4
+
+    # ── 主窗口与区域布局 ──────────────────────────────────
+
+    def __init__(self, snapshot, input_guard=None):
+        """按顶部按钮栏、中部卡片区、底部详情区的顺序组装窗口。"""
+        super().__init__()
+        self.setObjectName("thermalMonitor")
+        self.input_guard = input_guard
+        self.operations = {}
+        self.controls = {}
+        self.closing = False
+        self.cleanup = None
+        self.shutdown_complete = False
+        self.frames = deque(maxlen=1)
+        self.rtsp_url = os.environ.get("SAIDOG_RTSP_URL", "")
+        self.last_frame_at = None
+        self.seen_devices = set()
+
+        # 按信号名称保存读数标签，配置应保证名称全局唯一。
+        self.values_labels = {}
+        self.temperature_alarm_states = {}
+        main_layout = QVBoxLayout(self)
+        main_layout.setContentsMargins(8, 5, 8, 6)
+        main_layout.setSpacing(8)
+        #添加按钮行
+        main_layout.addLayout(self._build_button_row())
+        self.capture_state = QLabel()
+        self.capture_state.setProperty("role", "muted")
+        self.capture_state.setWordWrap(True)
+        main_layout.addWidget(self.capture_state)
+        #添加实时监控卡片的滚动区
+        main_layout.addWidget(self._build_card_scroll(snapshot))
+        #添加传感器详情和热成像视频
+        with mpl_style.context(["dark_background", {"font.family": ["Microsoft YaHei", "DejaVu Sans"]}]):
+            main_layout.addLayout(self._build_detail_panels(snapshot), 1)
+
+        main_layout.addWidget(self.status())
+        self.operation_timer = QTimer(self)
+        self.operation_timer.setInterval(50)
+        self.operation_timer.timeout.connect(self.poll_operations)
+
+        # 主线程每 100 毫秒读取一次快照。
+        self.refresh_timer = QTimer(self)
+        self.refresh_timer.timeout.connect(self.refresh_readings)
+        self.refresh_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.refresh_timer.start(100)
+        self.update_capture_status(snapshot, monotonic())
+
+    @classmethod
+    def from_config(cls, data_directory, input_guard):
+        BLL_JSON_InitDevices(str(Path(__file__).with_name("signals_config.json")))
+        BLL_datahub_v._CSV_DIR = data_directory / "csv_data"
+        return cls(BLL_GetDevicesSnapshot(), input_guard)
+
+    def owns_input(self, kind):
+        button = {"UDP": self.udp_button, "UT3200": self.ut3200_button}.get(kind)
+        return button in self.operations or HAL_startup_shutdown.HAL_UsesInput(kind)
+
+    def report_status(self, message):
+        self.status_log.appendPlainText(message)
+        self.status_message.emit(message)
+
+    def _build_button_row(self):
+        """创建顶部按钮栏，并为各按钮绑定对应的 BLL 启停函数。"""
+        button_row = QHBoxLayout()
+        button_row.setSpacing(8)
+        self.udp_button = QPushButton()
+        self.bind_button_click(self.udp_button, "机器狗", BLL_StartDog, BLL_StopDog)
+
+        self.ut3200_button = QPushButton()
+        self.bind_button_click(self.ut3200_button, "UT3200", BLL_StartUT3200, BLL_StopUT3200)
+
+        self.csv_button = QPushButton()
+        self.bind_button_click(
+            self.csv_button,
+            "CSV",
+            BLL_CSV_Start,
+            BLL_CSV_Stop,
+            text_start="开始存储",
+            text_stop="结束存储",
+        )
+
+        # IRCam 按钮绑定 BLL 启停接口，启动时传入帧回调。
+        self.IRCam_button = QPushButton()
+        self.bind_button_click(
+            self.IRCam_button,
+            "IRCam",
+            lambda attempt: BLL_StarIRCam(self.frames.append, self.rtsp_url, attempt),
+            BLL_StopIRCam
+        )
+
+        self.camera_settings = QPushButton("IRCam 设置")
+        self.camera_settings.clicked.connect(self.configure_camera)
+        button_row.addWidget(self.udp_button)
+        button_row.addWidget(self.ut3200_button)
+        button_row.addWidget(self.IRCam_button)
+        button_row.addWidget(self.camera_settings)
+        button_row.addStretch(1)
+        button_row.addWidget(self.csv_button)
+        return button_row
+
+    def configure_camera(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("热像仪连接设置")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("请输入热像仪的 RTSP 地址，配置在本次运行期间有效。"))
+        address = QLineEdit(self.rtsp_url)
+        address.setAccessibleName("RTSP 地址")
+        address.setPlaceholderText("rtsp://主机地址:554/取流路径")
+        address.setEchoMode(QLineEdit.EchoMode.Password)
+        layout.addWidget(address)
+        reveal = QCheckBox("显示地址")
+        reveal.toggled.connect(lambda enabled: address.setEchoMode(
+            QLineEdit.EchoMode.Normal if enabled else QLineEdit.EchoMode.Password))
+        layout.addWidget(reveal)
+        error = QLabel()
+        error.setProperty("role", "bad")
+        error.hide()
+        layout.addWidget(error)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        layout.addWidget(buttons)
+
+        def save():
+            url = QUrl(address.text().strip(), QUrl.ParsingMode.StrictMode)
+            if not url.isValid() or url.scheme().lower() not in ("rtsp", "rtsps") or not url.host():
+                error.setText("请输入带有主机地址的有效 RTSP 地址。")
+                error.show()
+                return
+            self.rtsp_url = url.toString(QUrl.ComponentFormattingOption.FullyEncoded)
+            dialog.accept()
+
+        buttons.accepted.connect(save)
+        buttons.rejected.connect(dialog.reject)
+        return dialog.exec() == QDialog.DialogCode.Accepted
+
+    def _build_card_scroll(self, snapshot):
+        """把实时监控卡片装进滚动区，统一设置滚动和尺寸。"""
+        monitor_page = self.build_monitor_page(snapshot)
+        card_scroll = QScrollArea()
+        card_scroll.setWidgetResizable(True)
+        card_scroll.setWidget(monitor_page)
+        card_scroll.setMaximumHeight(280)
+        card_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        card_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+
+        return card_scroll
+
+    def _build_detail_panels(self,snapshot):
+        """布置传感器详情和热成像视频，两个面板平分宽度。"""
+        panel_row = QHBoxLayout()
+        panel_row.setSpacing(12)
+
+        sensor = QGroupBox("传感器详情")
+        sensor_layout = QVBoxLayout(sensor)
+        # sensor 是现有的「传感器详情」面板。第二个参数表示按钮属于这个面板。
+        settings_button = QPushButton("曲线显示设置", sensor)
+        # 0 表示按钮不主动分配额外高度；AlignRight 让它靠面板右侧显示。
+        sensor_layout.addWidget(settings_button, 0, Qt.AlignmentFlag.AlignRight)
+        settings_button.clicked.connect(self.show_curve_settings)
+
+        # Figure 自动布局为上下坐标轴和图例预留空间。
+        figure = Figure(figsize=(5.8, 3.3), layout="constrained")
+        canvas = FigureCanvasQTAgg(figure)
+        canvas.setMinimumHeight(310)
+        self.canvas = canvas
+        # 把画布放进「传感器详情」的布局。
+        # 1 是伸缩因子，让画布使用面板里可伸缩的空间。
+        sensor_layout.addWidget(canvas,1)
+        current_panel, temp_panel = figure.subfigures(2, 1)  # 整张画布分成上下两块。
+        ax_current = current_panel.subplots()  # 上半块放电流坐标轴。
+        ax_temp = temp_panel.subplots()  # 下半块放温度坐标轴。
+        self.curve_axes = (ax_current, ax_temp)  # 保存上方电流图和下方温度图，供重画函数使用。
+        # 黑底用的 10 种亮色。每张图都从浅青开始分配。
+        curve_colors = [
+            "#55DDE0",  # 浅青
+            "#FFD166",  # 金黄
+            "#FF86A6",  # 粉红
+            "#86B8FF",  # 浅蓝
+            "#B2F078",  # 黄绿
+            "#C7A4FF",  # 浅紫
+            "#FFAA70",  # 浅橙
+            "#76F0BA",  # 薄荷绿
+            "#FF7777",  # 珊瑚红
+            "#F1F5F9",  # 银白
+        ]
+
+        color_count = len(curve_colors)
+        # 前 10 条用实线，接着 10 条用虚线，再接着 10 条用点划线。
+        curve_styles = ["-"] * color_count + ["--"] * color_count + ["-."] * color_count
+
+        for ax in self.curve_axes:
+            # 颜色列表重复三轮，和上面的 30 个线型一一对应。
+            ax.set_prop_cycle(color=curve_colors * 3, linestyle=curve_styles)
+        # 按信号 ID 保存曲线对象，供刷新和弹窗共用。
+        self.curve_lines = {}
+        for device in snapshot["devices"]:
+            for signal in device["signals"]:
+                # 沿用采集规则，只有明确设为 false 的信号才跳过。
+                if signal["enabled"] is False:
+                    continue
+
+                if device["id"] == "dog" and signal["unit"] == "A":
+                    ax = ax_current
+                    label = signal["name"]
+                # UT3200 的摄氏温度显示在下图，图例使用信号名称。
+                elif device["id"] == "ut3200" and signal["unit"] == "°C":
+                    ax = ax_temp
+                    label = f"通道 {signal['ch']}"
+                else:
+                    continue
+                line = ax.plot([], [], label=label)[0]
+                self.curve_lines[signal["id"]] = line
+        self.curve_colors = {line: line.get_color() for line in self.curve_lines.values()}
+
+        self.curve_history_seconds = 60 * 60  # 缓存时长：每条信号保留最近 3600 秒。
+        self.curve_window_seconds = 60        # 显示时长：上下两张图先显示最近 60 秒。
+        self.curve_sample = {sid: deque(maxlen=self.curve_history_seconds * 10 + 1)
+                             for sid in self.curve_lines}
+        for ax in self.curve_axes:
+            ax.set_xlim(0.0, self.curve_window_seconds)
+        # 标记本轮新增样本的信号。
+        self.dirty_curve_ids = set()
+
+        # 第一笔采样到来时，再确定共用时间轴的起点。
+        self.curve_start = None
+        ax_current.set(ylabel="电流（A）")
+        ax_temp.set(xlabel="时间（s）", ylabel="温度（°C）")
+        self.chart_empty_labels = {}
+        self.chart_legends = {}
+        # 每个区域只显示自己那张图的图例。
+        for panel, ax in ((current_panel, ax_current), (temp_panel, ax_temp)):
+            if ax.lines:
+                self.chart_legends[ax] = panel.legend(
+                    loc="outside upper left",  # 在区域顶部留一行或多行，图例靠左。
+                    ncols=4,
+                    columnspacing=1.0,  # 缩小列与列之间的空白。
+                    handlelength=1.0,  # 缩短每个条目前面的色线。
+                    handletextpad=0.6,  # 缩小色线与通道名称之间的空白。
+                    borderpad=0.5,  # 缩小图例四周的内边距。
+                    prop={"family": "Microsoft YaHei", "size": 8},
+                    frameon=False,
+                    borderaxespad=0,
+                )
+                self.chart_legends[ax].set_visible(False)
+            self.chart_empty_labels[ax] = ax.text(
+                0.5, 0.5, "等待采集数据", ha="center", va="center", transform=ax.transAxes)
+            ax.tick_params(axis="y", left=False, labelleft=False)
+
+        # 保留自动布局引擎，供尺寸变化或设置更新时恢复。
+        self.curve_layout_engine = figure.get_layout_engine()
+
+        def freeze_layout(event):
+            """画完一帧后，如果自动排版仍然开启，就固定这次算好的布局。"""
+            if figure.get_layout_engine() is self.curve_layout_engine:
+                figure.set_layout_engine("none")
+
+        def enable_layout_on_resize(event):
+            """画布变宽或变窄时，恢复自动排版，让子图适应新的画布尺寸。"""
+            figure.set_layout_engine(self.curve_layout_engine)
+        # 尺寸变化时恢复自动布局，下一帧绘完后重新固定。
+        canvas.mpl_connect("draw_event", freeze_layout)
+        canvas.mpl_connect("resize_event", enable_layout_on_resize)
+
+
+        ircam = QGroupBox("热成像视频")
+        ircam_layout = QVBoxLayout(ircam)
+        self.ircam_label = QLabel()
+        self.ircam_label.setText("热像仪未启动\n点击「IRCam开始采集」")
+        self.ircam_label.setProperty("role", "muted")
+        self.ircam_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.ircam_label.setMinimumHeight(180)
+        self.ircam_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        ircam_layout.addWidget(self.ircam_label)
+
+        panel_row.addWidget(sensor, 3)
+        panel_row.addWidget(ircam, 2)
+        return panel_row
+
+    def show_curve_settings(self):
+        """点击「曲线显示设置」时，打开设置弹窗。"""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("曲线显示设置")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("显示最近", dialog))
+        time_row = QHBoxLayout()
+        layout.addLayout(time_row)
+        time_group = QButtonGroup(dialog)
+        time_group.setExclusive(True)  # 选择一个档位时，自动取消上一个。
+        for minutes in (1,5,10,60):
+            seconds = minutes * 60
+            button = QPushButton(f'{minutes}分钟', dialog)
+            button.setCheckable(True)
+            time_group.addButton(button, seconds)
+            # 每次打开弹窗时，选中主界面当前正在使用的档位。
+            button.setChecked(seconds == self.curve_window_seconds)
+            time_row.addWidget(button)  # 把按钮放到刚才创建的横向布局中。
+
+        layout.addWidget(QLabel("显示曲线", dialog))  # 下方为曲线复选框列表。
+        # 滚动区承载复选框列表，最大高度由下方设置。
+        curve_scroll = QScrollArea(dialog)
+        curve_scroll.setWidgetResizable(True)  # 列表宽度跟随弹窗调整。
+        curve_scroll.setMaximumHeight(300)     # 内容超出这个高度时，可以向下滚动。
+        # 2. 创建滚动区的内容页。所有复选框都放在这一页上。
+        curve_list = QWidget()
+        list_layout = QVBoxLayout(curve_list)
+        list_layout.setAlignment(Qt.AlignmentFlag.AlignTop)  # 项目少时靠上排列。
+        # 3. 按现有信号创建复选框，继续用信号 ID 记录对应关系。
+        checkboxes = {}
+        for sid, line in self.curve_lines.items():
+            # line.get_label() 取出建线时用的信号名称，例如“UT3200+ 通道2 温度”。
+            checkbox = QCheckBox(line.get_label())
+            # 打开弹窗时，按曲线当前的可见状态打勾。上次隐藏的线，这次打开仍是空框。
+            checkbox.setChecked(line.get_visible())
+            list_layout.addWidget(checkbox)  # 把这一项放进弹窗的纵向布局。
+            checkboxes[sid] = checkbox  # 点“确定”时，通过同一个 ID 找回对应的线
+        # 4. 把整页交给滚动区，再把滚动区放到弹窗的“显示曲线”标题下方
+        curve_scroll.setWidget(curve_list)
+        layout.addWidget(curve_scroll)
+
+        # 创建标准按钮区。竖线 | 表示同时需要「确定」和「取消」两种按钮。
+        standard = QDialogButtonBox.StandardButton
+        buttons = QDialogButtonBox(standard.Ok | standard.Cancel, parent=dialog)
+        buttons.button(standard.Ok).setText("确定")
+        buttons.button(standard.Cancel).setText("取消")
+        layout.addWidget(buttons)               # 把按钮区放进弹窗自己的布局。
+
+        # 按钮区发出信号，弹窗接收信号并记录用户的选择。
+        buttons.accepted.connect(dialog.accept)  # 点「确定」，以“接受”结果关闭。
+        buttons.rejected.connect(dialog.reject)  # 点「取消」，以“取消”结果关闭。
+        # exec() 等到弹窗关闭才返回。点“确定”时，返回值为 Accepted。
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            for sid, checkbox in checkboxes.items():
+                # isChecked() 读出用户的选择，再交给同一 ID 对应的曲线。
+                self.curve_lines[sid].set_visible(checkbox.isChecked())
+            self.curve_window_seconds = time_group.checkedId()  # 按钮 ID 对应显示时长（秒）。
+            self.redraw_curves(force=True)  # 勾选状态已改变，立即按当前缓存重画。
+        dialog.deleteLater()  # 无论点确定、取消还是右上角 ×，都回收这次弹窗。
+
+    def status(self):
+        status_log = QPlainTextEdit()
+        # 要让屏幕阅读器识别设备状态框。
+        status_log.setAccessibleName("设备状态")
+        # 无消息时显示占位文字。
+        status_log.setPlaceholderText("设备状态")
+        status_log.setReadOnly(True)
+        status_log.setMaximumBlockCount(200)  # 超过 200 条后移除最早的消息
+
+        margin = 3
+        status_log.document().setDocumentMargin(margin)
+        line_height = status_log.fontMetrics().lineSpacing()
+        frame = status_log.frameWidth()
+        # 状态框高度预留三行文字、上下留白和边框。
+        status_log.setFixedHeight(3 * line_height + 2 * margin + 2 * frame)
+        self.status_log = status_log
+        return status_log
+
+    # ── 实时监控卡片与定时刷新 ──────────────────────────────
+
+    def build_monitor_page(self, snapshot):
+        # 创建「实时监控」页。各个设备组会从上往下放进这个布局。
+        page = QWidget()
+        page.setObjectName("thermalReadings")
+        page_layout = QVBoxLayout(page)
+
+        # 字典里的标签属于当前页面。以后初始化重建页面时，要重新登记新标签。
+        self.values_labels.clear()
+
+        # 传入 page_layout，表示这次需要建卡，并用启动快照填上初始读数。
+        self.update_monitor_cards(snapshot, page_layout)
+
+        # 底部留出伸缩空间，让设备组靠页面顶部排列。
+        page_layout.addStretch()
+        return page
+
+    def refresh_readings(self):
+        snapshot = BLL_GetDevicesSnapshot()
+        read_time = monotonic()
+        # 同一份快照供报警、卡片和曲线共用。
+        self.temperature_alarm_states, alarm_messages = BLL_CheckTemperatureSnapshot(
+            snapshot, self.temperature_alarm_states
+        )
+        # 所有曲线共用本轮快照的读取时刻。
+        self.update_monitor_cards(
+            snapshot,
+            on_signal=lambda signal:self.collect_curve_sample(signal,read_time)
+        )
+        # 卡片循环结束后，所有新点都已入队，再统一绘图。
+        if self.isVisible():
+            self.redraw_curves()
+            if self.frames:
+                self.show_ircam_frame(self.frames.pop())
+        self.update_capture_status(snapshot, read_time)
+        for message in alarm_messages:
+            self.report_status(message)
+
+        for message in take_device_errors():
+            # 按「日期 时间 设备名 详情」拆分采集异常，详情保留原文。
+            date, time, device, detail = message.split(maxsplit=3)
+            if device == "UDP":
+                message = f"{date} {time}  机器狗 {detail}"
+            self.report_status(message)
+
+            if device == "IRCam" and not HAL_startup_shutdown.IRCam_stop_event.is_set():
+                if self.IRCam_button.isChecked():
+                    self.frames.clear()
+                    self.last_frame_at = None
+                    self.ircam_label.setText("视频中断，正在重连…")
+                continue
+            button = {
+                "UT3200": self.ut3200_button,
+                "UDP": self.udp_button,
+                "IRCam": self.IRCam_button,
+            }.get(device)
+
+            # 只有正在采集的按钮才点。已复原的按钮再点就会重新启动。
+            if button is not None and button.isChecked():
+                job = self.operations.get(button)
+                if job and job.starting:
+                    job.stop_after_start = True
+                elif job is None:
+                    button.click()
+
+    def operation_status(self, button):
+        job = self.operations[button]
+        if job.attempt and job.attempt.cancelled.is_set():
+            if monotonic() - job.attempt.cancelled_at > 2:
+                return f"{job.attempt.reason}，等待驱动释放 {job.attempt.port_name}"
+            return f"{job.attempt.reason}，正在释放…"
+        if job.attempt:
+            remaining = max(0, int(job.attempt.deadline - monotonic() + 0.99))
+            return f"正在连接 {job.attempt.port_name}（剩余 {remaining} 秒）"
+        return "正在连接…" if job.starting else "正在停止…"
+
+    def update_capture_status(self, snapshot, now):
+        devices = {device["id"]: device["signals"] for device in snapshot["devices"]}
+        states = []
+        for key, label, button in (("dog", "机器狗 UDP 8080", self.udp_button),
+                                   ("ut3200", "UT3200", self.ut3200_button)):
+            if button in self.operations:
+                status = self.operation_status(button)
+            elif not button.isChecked():
+                self.seen_devices.discard(key)
+                status = "未采集"
+            else:
+                timestamps = [s["ts"] for s in devices.get(key, ()) if s["value"] is not None and s["ts"]]
+                if timestamps and (datetime.now() - datetime.fromisoformat(max(timestamps))).total_seconds() < 5:
+                    self.seen_devices.add(key)
+                    status = "正在接收"
+                else:
+                    status = "数据超时" if key in self.seen_devices else "等待数据"
+            states.append(f"{label}  {status}")
+        if self.IRCam_button in self.operations:
+            camera = self.operation_status(self.IRCam_button)
+        elif not self.IRCam_button.isChecked():
+            camera = "未采集" if self.rtsp_url else "未配置"
+        elif self.last_frame_at is not None and now - self.last_frame_at < 4:
+            camera = "视频在线"
+        else:
+            camera = "等待视频"
+        recording = "正在写入" if self.csv_button.isChecked() else "未记录"
+        if self.csv_button in self.operations:
+            recording = "正在启动…" if self.csv_button.isChecked() else "正在停止…"
+        states.extend((f"IRCam  {camera}", f"CSV  {recording}"))
+        state_text = "   /   ".join(states)
+        if self.capture_state.text() != state_text:
+            self.capture_state.setText(state_text)
+
+    def apply_colors(self, colors):
+        light_curve_colors = ("#168b92", "#9a641a", "#b2436d", "#2c66ae", "#4b701e", "#7e4cb5", "#a85025", "#16825c")
+        figure = self.canvas.figure
+        figure.set_facecolor(colors["panel"])
+        for panel in figure.subfigs:
+            panel.set_facecolor(colors["panel"])
+        for ax in self.curve_axes:
+            ax.set_facecolor(colors["inset"])
+            ax.tick_params(colors=colors["muted"], labelsize=9)
+            ax.xaxis.label.set_color(colors["muted"])
+            ax.yaxis.label.set_color(colors["muted"])
+            for spine in ax.spines.values():
+                spine.set_color(colors["line"])
+            ax.grid(True, color=colors["grid"], linewidth=0.7)
+            self.chart_empty_labels[ax].set_color(colors["muted"])
+            legend = self.chart_legends.get(ax)
+            if legend is not None:
+                for label in legend.get_texts():
+                    label.set_color(colors["ink"])
+            if colors["base"] == "#edf2f8":
+                for i, line in enumerate(ax.lines):
+                    line.set_color(light_curve_colors[i % len(light_curve_colors)])
+            else:
+                for line in ax.lines:
+                    line.set_color(self.curve_colors[line])
+            if legend is not None:
+                for handle, curve in zip(legend.legend_handles, ax.lines):
+                    handle.set_color(curve.get_color())
+        self.canvas.draw_idle()
+
+    @Slot(object)
+    def show_ircam_frame(self, frame):
+        """在 UI 主线程中，把 HAL 发来的一帧 OpenCV 图像显示到视频面板。"""
+
+        # 停止采集后丢弃 Qt 队列里尚未送达的帧。
+        if not self.IRCam_button.isChecked():
+            return
+        self.last_frame_at = monotonic()
+
+        height, width = frame.shape[:2]
+
+        image = QImage(
+            frame.data,  # NumPy 数组的像素缓冲区
+            width,  # QImage 的参数顺序是先宽、后高
+            height,
+            frame.strides[0],  # 从一行像素的起点到下一行起点的字节数
+            QImage.Format.Format_BGR888,  # OpenCV 默认通道顺序为蓝、绿、红，各 8 位
+        )
+
+        # 把图像转成 QLabel 可以显示的 QPixmap，再缩放到视频面板当前的大小。
+        pixmap = QPixmap.fromImage(image).scaled(
+            self.ircam_label.contentsRect().size(),  # 标签内部可用于显示的区域
+            Qt.AspectRatioMode.KeepAspectRatio,  # 保持原始宽高比，避免画面变形
+            Qt.TransformationMode.SmoothTransformation,  # 缩放时平滑处理
+        )
+
+        self.ircam_label.setPixmap(pixmap)
+
+    def update_monitor_cards(self, snapshot,page_layout=None,*, on_signal=None):
+        # 建卡和刷新共用这一组循环，遍历顺序沿用 JSON 中的顺序。
+        for device in snapshot["devices"]:
+            grid = None
+            card_index = 0
+            for signal in device["signals"]:
+                if signal["enabled"] is False:
+                    continue
+
+                # 定时刷新通过回调采集曲线样本，初次建卡不传回调。
+                if on_signal is not None:
+                    on_signal(signal)
+                signal_name = signal["name"]
+
+                if page_layout is not None:
+                    # 遇到该设备第一条可显示的信号时，才创建设备组。
+                    # 同一设备的读数卡共用一个网格。
+                    if grid is None:
+                        group = QGroupBox(device["name"])
+                        grid = QGridLayout(group)
+                        page_layout.addWidget(group)
+
+                    # 信号名称作为卡片标题。卡片里的QLabel专门显示读数。
+                    card = QGroupBox(f"通道 {signal['ch']}" if device["id"] == "ut3200" else signal_name)
+                    card.setToolTip(signal_name)
+                    card_layout = QVBoxLayout(card)
+                    label = QLabel()
+                    label.setProperty("role", "value")
+                    card_layout.addWidget(label)
+                    # 按信号名称登记读数标签，刷新时直接查找对应控件。
+                    self.values_labels[signal_name] = label
+                    # 每行八张卡片，停用信号不占用位置。
+                    row,column = divmod(card_index,8)
+                    grid.addWidget(card,row,column)
+                    card_index += 1
+                else:
+                    # 刷新时按名称取出建卡阶段保存的 QLabel。
+                    # 当前页面里没有对应卡片时，跳过这条信号。
+                    label = self.values_labels.get(signal_name)
+                    if label is None:
+                        continue
+                value = signal["value"]
+                fmt = signal["fmt"]
+                unit = signal["unit"]
+                if value is None or value =="":
+                    text = "—"
+                elif fmt:
+                    try:
+                        # 统一按数字格式化温度值和 UDP 数字字符串。
+                        text = fmt.format(float(value))
+                    except (TypeError, ValueError, IndexError, KeyError):
+                        text = str(value)
+                else:
+                    text = str(value)
+                label.setText("—" if text == "—" else f"{text} {unit}")
+                # 越限时用红色。空样式会恢复标签的默认字体颜色。
+                is_alarm = signal["id"] in self.temperature_alarm_states
+                style = "color: #ff6b6b;" if is_alarm else ""
+
+                # 颜色变化时才设置，避免每次定时刷新都重复设置。
+                if label.styleSheet() != style:
+                    label.setStyleSheet(style)
+
+    def collect_curve_sample(self, signal,read_at):
+        sid = signal["id"]
+        samples = self.curve_sample.get(sid)
+        if samples is None:
+            return False
+
+        try:
+            value = float(signal["value"])  # 兼容 UDP 的数字字符串和 UT3200 的温度值。
+        except (TypeError, ValueError):
+            value = float("nan")  # 快照里的 None、空字符串等都按缺测处理。
+
+        if not isfinite(value):
+            # 首次缺测时追加 NaN，避免恢复后跨断流区间连线。
+            if samples and isfinite(samples[-1][1]):
+                samples.append((samples[-1][0], float("nan")))
+
+            return False
+
+        # 第一笔采样定为 0 秒，上下两张图共用这个起点。
+        if self.curve_start is None:
+            self.curve_start = read_at
+        elapsed = read_at - self.curve_start  # 本轮快照对应的横坐标，单位秒。
+        if not samples:  # 这条线即将从空图变成有真实读数的曲线。
+            self.canvas.figure.set_layout_engine(self.curve_layout_engine)
+        samples.append((elapsed, value))
+
+        self.dirty_curve_ids.add(sid)
+        # 每条曲线只记录首个样本的调试日志。
+        if len(samples) == 1:
+            print("曲线收到首笔", sid, read_at, value)
+        return True
+
+    def redraw_curves(self,force=False):
+        """集中更新本轮收到新点的曲线，最后请求一次重画。"""
+        if not self.dirty_curve_ids and not force:
+            return
+
+        if force:  # 设置变化时重新计算布局。
+            self.canvas.figure.set_layout_engine(self.curve_layout_engine)
+        latest_time = max(
+            (samples[-1][0] for samples in self.curve_sample.values() if samples),
+            default=0)
+        keep_form = latest_time - self.curve_history_seconds
+        left = max(0.0,latest_time - self.curve_window_seconds)
+        right = left+ self.curve_window_seconds
+
+        for sid,samples in self.curve_sample.items():
+            # 队首是最早的点。只有早于一小时的数据才从队列中删除。
+            while samples and samples[0][0] < keep_form:
+                samples.popleft()
+            # 隐藏期间照常入队；这一轮跳过该线的绘制。
+            line = self.curve_lines[sid]
+            if not line.get_visible():
+                continue
+
+            # 从队尾向前取当前显示时窗内的样点。
+            xs, ys = [], []
+            for elapsed, value in reversed(samples):
+                if elapsed < left:
+                    break
+                xs.append(elapsed)
+                ys.append(value)
+
+            # 按时间正序交给曲线对象。
+            xs.reverse()
+            ys.reverse()
+            line.set_data(xs, ys)
+
+        for ax in self.curve_axes:
+            ax.set_xlim(left, right)  # 两张图共用同一段显示时间。
+            visible_curves = [line for line in ax.lines if line.get_visible()]
+            has_data = any(any(isfinite(y) for y in line.get_ydata()) for line in visible_curves)
+            self.chart_empty_labels[ax].set_text("等待采集数据" if visible_curves else "未选择显示曲线")
+            self.chart_empty_labels[ax].set_visible(not has_data)
+            legend = self.chart_legends.get(ax)
+            if legend is not None:
+                if legend.get_visible() != has_data:
+                    self.canvas.figure.set_layout_engine(self.curve_layout_engine)
+                legend.set_visible(has_data)
+            ax.tick_params(axis="y", left=has_data, labelleft=has_data)
+            ax.relim(visible_only=True)  # 根据当前可见曲线重新计算数据范围。
+            ax.autoscale_view(scalex=False)  # 自动调整纵轴，横轴由上一行 set_xlim 指定。
+
+        self.dirty_curve_ids.clear()
+        self.canvas.draw_idle()
+
+    # ── 按钮启停与后台结果 ─────────────────────────────────
+
+    def bind_button_click(
+        self, button, name, start, stop,
+        text_start="开始采集", text_stop="结束采集",
+    ):
+        """设置按钮的初始状态，并在点击时传入对应的启停函数。"""
+        button.setCheckable(True)
+        button.setText(f"{name}{text_start}")
+        self.controls[button] = (name, start, stop, text_start, text_stop)
+        button.clicked.connect(lambda checked: self.button_clicked(button, checked))
+
+    def button_clicked(self, button, checked):
+        if self.closing:
+            return
+        if button in self.operations:
+            self.cancel_connection(button, "已取消")
+            return
+        if checked and button is self.IRCam_button and not self.rtsp_url:
+            button.setChecked(False)
+            if not self.configure_camera():
+                return
+            button.setChecked(True)
+        name, start, stop, _, _ = self.controls[button]
+        kind = {"机器狗": "UDP", "UT3200": "UT3200"}.get(name)
+        if checked and kind and self.input_guard and self.input_guard(kind):
+            button.setChecked(False)
+            self.report_status(f"{name} 启动失败，设备连接页正在使用同一资源，请先在该页停止采集。")
+            return
+
+        attempt = None
+        operation = start if checked else stop
+        if checked and name in self.CONNECT_TIMEOUT:
+            attempt = HAL_startup_shutdown.ConnectAttempt(self.CONNECT_TIMEOUT[name])
+            operation = lambda: start(attempt)
+        if button is self.IRCam_button:
+            self.camera_settings.setEnabled(False)
+            self.frames.clear()
+            self.last_frame_at = None
+            self.ircam_label.setText("正在连接热像仪…" if checked else "正在停止视频…")
+        button.setEnabled(attempt is not None)
+        button.setText(f"取消连接 · {name}" if attempt else f"{name}{'正在启动…' if checked else '正在停止…'}")
+        job = _Operation(name, operation, checked, attempt)
+        self.operations[button] = job
+        try:
+            job.start()
+        except RuntimeError as error:
+            job.error = error
+        self.operation_timer.start()
+
+    def cancel_connection(self, button, reason):
+        job = self.operations[button]
+        if not job.attempt or job.attempt.cancelled.is_set():
+            return
+        job.attempt.cancel(reason)
+        button.setChecked(False)
+        button.setEnabled(False)
+        name = self.controls[button][0]
+        button.setText(f"{name}正在释放…")
+        self.report_status(f"{name} {job.attempt.port_name} {reason}，正在释放连接")
+        if button is self.IRCam_button:
+            self.ircam_label.setText(reason)
+
+    def poll_operations(self):
+        if self.closing:
+            self.poll_shutdown()
+            return
+        for button, job in list(self.operations.items()):
+            if job.is_alive():
+                if job.attempt and monotonic() >= job.attempt.deadline:
+                    self.cancel_connection(button, "连接超时")
+                continue
+            del self.operations[button]
+            name, _, _, start_text, stop_text = self.controls[button]
+            cancelled = job.attempt and job.attempt.cancelled.is_set()
+            if job.starting and not job.error and (cancelled or job.stop_after_start):
+                # 设备在取消或异常与结果轮询之间刚好启动，必须先完整停采。
+                button.setChecked(False)
+                self.button_clicked(button, False)
+                continue
+            active = not job.starting if job.error else job.starting
+            button.setChecked(active)
+            button.setEnabled(True)
+            button.setText(name + (stop_text if active else start_text))
+            if button is self.IRCam_button:
+                self.camera_settings.setEnabled(not active)
+                if not active:
+                    self.frames.clear()
+                    self.last_frame_at = None
+                    self.ircam_label.setText("热像仪连接失败\n请检查地址和网络，再重新启动采集"
+                                             if job.error and not cancelled else "热像仪未启动")
+            if cancelled:
+                result = f"{job.attempt.reason}，已释放连接"
+            else:
+                action = "启动" if job.starting else "关闭"
+                result = action + "成功"
+                if job.error:
+                    detail = " ".join("".join(format_exception_only(job.error)).split())
+                    result = f"{action}失败（{detail}）"
+            timestamp = datetime.now().isoformat(sep=" ", timespec="seconds")
+            self.report_status(f"{timestamp}  {name} {result}")
+        if not self.operations:
+            self.operation_timer.stop()
+
+    def stop_on_quit(self):
+        """先发停止请求，等待期间继续处理 Qt 消息。返回 True 表示可以关闭。"""
+        if self.closing:
+            return self.shutdown_complete
+        self.closing = True
+        self.refresh_timer.stop()
+        self.setEnabled(False)
+        self.shutdown_deadline = monotonic() + self.SHUTDOWN_TIMEOUT
+        for button in self.operations:
+            self.cancel_connection(button, "退出时取消连接")
+        BLL_datahub_v.BLL_RequestStops()
+        if (not self.operations and not HAL_startup_shutdown.HAL_HasResources()
+                and not BLL_datahub_v.BLL_HasBackgroundTasks()):
+            self.shutdown_complete = True
+            return True
+        self.capture_state.setText("正在停止采集并关闭数据文件…")
+        self.operation_timer.start()
+        return False
+
+    def poll_shutdown(self):
+        # 等启停操作交还句柄后再清理，避免两个线程同时关闭同一个串口。
+        if self.cleanup is None and not any(job.is_alive() for job in self.operations.values()):
+            self.operations.clear()
+            self.cleanup = _Operation("shutdown", BLL_ShutDowmAll)
+            self.cleanup.start()
+        if self.cleanup is not None and not self.cleanup.is_alive():
+            if self.cleanup.error:
+                self.report_status(f"退出清理失败：{self.cleanup.error}")
+        elif monotonic() < self.shutdown_deadline:
+            return
+        else:
+            self.report_status("热管理退出等待超时，仍有设备或文件未确认释放")
+        self.operation_timer.stop()
+        self.shutdown_complete = True
+        self.shutdown_finished.emit()
+
+
+# ── 程序入口 ────────────────────────────────────────────
+
+def main():
+    """加载同目录的 JSON 配置，用初始快照创建窗口，再进入 Qt 事件循环。"""
+    app = QApplication([])
+    # 曲线采用黑底浅色轴与图例。
+    mpl_style.use("dark_background")
+
+    # 设置 Qt 控件配色。QWidget 规则覆盖主窗口、卡片、标签和状态消息栏。
+    app.setStyleSheet("""
+        QWidget {
+            background-color: #000000;
+            color: #eeeeee;
+        }
+        /* 所有组框使用固定的灰色边线，在黑色背景上清晰可见。 */
+        QGroupBox {
+            border: 1px solid #888888;
+            border-radius: 6px;
+            margin-top: 0.7em;  /* 在顶部给组框标题留出空间。 */
+        }
+
+        /* 组框标题放在左上角，用黑色背景盖住标题背后的边线。 */
+        QGroupBox::title {
+            subcontrol-origin: margin;
+            subcontrol-position: top left;
+            left: 10px;
+            padding: 0 4px;
+            background-color: #000000;
+            color: #eeeeee;
+        }
+        /* 用灰色边框区分黑底上的按钮和周围区域 */
+        QPushButton {
+            border: 1px solid #666666;
+            border-radius: 4px;
+            padding: 4px 10px;
+        }
+
+        /* 鼠标悬停、采集已启动、按钮暂时禁用时，给出不同的视觉反馈 */
+        QPushButton:hover {
+            background-color: #222222;
+        }
+        QPushButton:checked {
+            background-color: #303030;
+            border-color: #aaaaaa;
+        }
+        QPushButton:disabled {
+            color: #888888;
+        }
+    """)
+    config_path = Path(__file__).with_name("signals_config.json")
+    BLL_JSON_InitDevices(str(config_path))
+    snapshot = BLL_GetDevicesSnapshot()
+
+    class MonitorWindow(QMainWindow):
+        def closeEvent(self, event):
+            if not monitor.stop_on_quit():
+                event.ignore()
+                return
+            super().closeEvent(event)
+
+    window = MonitorWindow()
+    window.setWindowTitle("机器狗监控台")
+    window.setWindowIcon(QIcon(str(Path(__file__).with_name("robotdog.ico"))))
+    window.resize(900, 600)
+    monitor = ThermalMonitor(snapshot)
+    window.setCentralWidget(monitor)
+    monitor.shutdown_finished.connect(window.close, Qt.ConnectionType.QueuedConnection)
+    window.show()
+    app.exec()
+
+
+if __name__ == "__main__":
+    main()
