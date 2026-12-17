@@ -28,9 +28,10 @@ from appearance import (
 from diagnostics import DevicesPage, TelemetryPage
 from journal import Journal, LogPage
 from localization import display, translate_widgets
-from motion_control import GAITS, MODES, Runner, ScenarioStore, SimulatedTransport
+from motion_control import Runner, ScenarioStore, SimulatedTransport
 from pages import ManualPage, Overview, TestsPage, ask, warn
 from sdk_transport import SDKTransport
+from seres_udp import SeresUdpTransport, interface_fields
 
 PAGES = {
     "overview": "设备总览", "telemetry": "实时遥测", "robot": "机器狗控制",
@@ -96,10 +97,28 @@ class ControlSession(C.QObject):
                 fault = f"，{status[2]}" if status[2] else ""
                 self.record("异常" if fault else "通信",
                             f"运动 DDS {'在线' if state else '离线'} · 低层 DDS {'在线' if low else '离线'}{fault}")
-            for category, detail in self.transport.events():
+        elif isinstance(self.transport, SeresUdpTransport):
+            linked = self.transport.linked(self.now)
+            fault = state.fault if state else ""
+            status = (linked, self.transport.closed, fault)
+            if status != self._link_status:
+                self._link_status = status
+                if self.transport.closed:
+                    text = "自研机器狗 UDP 已断开"
+                elif fault:
+                    text = f"SD1 周期帧{'在线' if linked else '中断'}，{fault}"
+                elif linked:
+                    text = "SD1 周期帧在线"
+                else:
+                    text = "正在等待 SD1 周期帧"
+                self.record("异常" if fault or self.transport.closed else "通信", text)
+        events = getattr(self.transport, "events", None)
+        if events is not None:
+            for category, detail in events():
                 self.record(category, detail)
         if self.now >= self.next_sample:
-            self.samples.append((self.now, None if state is None else state.speed))
+            fields = interface_fields(state)
+            self.samples.append((self.now, None if fields is None else fields["vx"]))
             self.next_sample = self.now + 0.19
         for category, detail in self.runner.events:
             self.record(category, detail)
@@ -130,25 +149,32 @@ class ControlSession(C.QObject):
         self._check_switch(argv if control else None)
         self.select_transport(SDKTransport(argv, control))
 
-    def _check_switch(self, argv=None):
+    def _switch_token(self, transport):
+        if isinstance(transport, SDKTransport) and transport.control:
+            return transport.argv
+        if isinstance(transport, SeresUdpTransport):
+            return transport.endpoint
+        return None
+
+    def _check_switch(self, token=None):
         runner = self.runner
         if runner.active or runner.manual_motion:
             raise ValueError("请先停止当前运行。")
         if runner.stop_unconfirmed:
-            if not isinstance(self.transport, SDKTransport) or argv != self.transport.argv:
-                raise ValueError("停止状态未确认。请使用相同的真机控制设置重连后重试停止。")
+            if token != self._switch_token(self.transport):
+                raise ValueError("停止状态未确认。请使用相同的控制连接重连后重试停止。")
         elif self.state and not self.state.stopped and getattr(self.transport, "enabled", True):
             raise ValueError("请先停止当前设备。")
 
     def select_transport(self, transport):
         try:
-            self._check_switch(transport.argv if isinstance(transport, SDKTransport) and transport.control else None)
+            self._check_switch(self._switch_token(transport))
         except ValueError:
-            if isinstance(transport, SDKTransport):
+            if isinstance(transport, (SDKTransport, SeresUdpTransport)):
                 transport.close()
             raise
-        if isinstance(self.transport, SDKTransport):
-            self.transport.close()
+        if isinstance(self.transport, (SDKTransport, SeresUdpTransport)):
+            self.transport.shutdown()
         self.transport = transport
         if self.runner.stop_unconfirmed:
             self.runner.transport = transport
@@ -193,15 +219,16 @@ class Inspector(W.QWidget):
         self.badge = text("等待反馈", "bad")
         layout.addLayout(controls(text("设备反馈", "section"), None, self.badge))
         self.speed = text("—", "readout")
-        layout.addWidget(text("实时速度  m/s", "small"))
+        layout.addWidget(text("纵向速度  m/s", "small"))
         layout.addWidget(self.speed)
         layout.addWidget(line())
         grid = W.QGridLayout()
         grid.setHorizontalSpacing(11)
         grid.setVerticalSpacing(6)
         self.signals = {}
-        for i, (key, name) in enumerate((("mode", "运动模式"), ("motion", "运动状态"),
-                                         ("position", "位置 X/Y/Z · m"), ("attitude", "姿态 R/P/Y · °"))):
+        for i, (key, name) in enumerate((("action", "动作"), ("phase", "阶段"),
+                                         ("velocity", "速度 vx / vy / vyaw"), ("attitude", "姿态 R/P/Y · °"),
+                                         ("fault", "故障"))):
             grid.addWidget(text(name, "muted"), i, 0)
             readout = text("—")
             readout.setAlignment(C.Qt.AlignRight | C.Qt.AlignVCenter)
@@ -279,19 +306,23 @@ class Inspector(W.QWidget):
             self._fit_records()
 
     def update_device(self, state, runner, now):
-        ok = state is not None and not state.fault
-        self.badge.setText("反馈正常" if ok else "设备故障" if state else "已离线")
+        fields = interface_fields(state)
+        ok = fields is not None and not fields["fault"]
+        self.badge.setText("反馈正常" if ok else "设备故障" if fields else "等待周期帧")
         recolor(self.badge, "good" if ok else "bad")
-        if state is None:
+        if fields is None:
             values = dict.fromkeys(self.signals, "—")
+            self.speed.setText("—")
         else:
+            velocity = (fields["vx"], fields["vy"], fields["vyaw"])
             values = {
-                "mode": MODES.get(state.mode, state.mode),
-                "motion": GAITS.get(state.gait, state.motion) if state.mode == "walk" else state.motion,
-                "position": " / ".join(f"{v:.2f}" for v in state.position),
-                "attitude": " / ".join(f"{v:.1f}" for v in state.attitude),
+                "action": fields["action"] or "—",
+                "phase": fields["phase"] or "—",
+                "velocity": " / ".join("—" if value is None else f"{value:.2f}" for value in velocity),
+                "attitude": " / ".join("—" if value is None else f"{value:.1f}" for value in fields["attitude"]),
+                "fault": fields["fault"] or "—",
             }
-        self.speed.setText(f"{state.speed:.2f}" if state else "—")
+            self.speed.setText("—" if fields["vx"] is None else f"{fields['vx']:.2f}")
         for key, field in self.signals.items():
             field.setText(values[key])
         self.phase.setText(phase_label(runner))
@@ -309,7 +340,7 @@ class MainWindow(W.QMainWindow):
 
     def __init__(self, store_path, transport=None, legacy=None):
         super().__init__()
-        self.setWindowTitle("赛力斯 Go2 · 四足机器狗能量管理平台")
+        self.setWindowTitle("赛力斯 · 四足机器狗能量管理平台")
         self.resize(self.DESIGN_WIDTH, self.DESIGN_HEIGHT)
         self.setMinimumSize(1020, 680)
         self._leave = False
@@ -475,13 +506,13 @@ class MainWindow(W.QMainWindow):
         title = W.QVBoxLayout()
         title.setSpacing(0)
         title.addWidget(text("四足机器狗测试控制台", "brand"))
-        title.addWidget(text("GO2  /  测试与采集", "small"))
+        title.addWidget(text("赛力斯  /  测试与采集", "small"))
         layout.addLayout(title)
         layout.addSpacing(12)
         self.path = text("设备总览", "muted")
         layout.addWidget(self.path)
         layout.addStretch(1)
-        self.connect_btn = action("断开连接", self._connection_action)
+        self.connect_btn = action("连接自研机器狗", self._connection_action)
         layout.addWidget(self.connect_btn)
         self.language_btn = action("English", self._toggle_language)
         layout.addWidget(self.language_btn)
@@ -536,7 +567,7 @@ class MainWindow(W.QMainWindow):
         layout.addWidget(line())
         layout.addWidget(text("设备", "small"))
         device, box = card("inset", spacing=2, margins=(8, 6, 8, 7))
-        box.addWidget(text("Unitree Go2", "section"))
+        box.addWidget(text("赛力斯机器狗", "section"))
         self.device_state = text("等待反馈", "small")
         box.addWidget(self.device_state)
         layout.addWidget(device)
@@ -593,14 +624,27 @@ class MainWindow(W.QMainWindow):
     def _connection_action(self):
         transport = self.session.transport
         if isinstance(transport, SimulatedTransport):
-            self.session.toggle_simulator()
+            self.devices._connect_dog()
+            if isinstance(self.session.transport, SimulatedTransport):
+                self.go_to("devices")
         elif isinstance(transport, SDKTransport):
             try:
                 if transport.closed:
                     self.session.select_sdk(transport.argv, transport.control)
                 else:
                     self.session._check_switch()
-                    transport.close()
+                    transport.shutdown()
+                    self.session.record("通信", "已断开连接")
+                    self.session.tick()
+            except ValueError as exc:
+                warn(self, "设备连接", str(exc))
+        elif isinstance(transport, SeresUdpTransport):
+            try:
+                if transport.closed:
+                    self.session.select_transport(SeresUdpTransport(*transport.endpoint))
+                else:
+                    self.session._check_switch()
+                    transport.shutdown()
                     self.session.record("通信", "已断开连接")
                     self.session.tick()
             except ValueError as exc:
@@ -667,10 +711,15 @@ class MainWindow(W.QMainWindow):
         self.reset_stop_btn.setEnabled(runner.can_reset_emergency(self.session.now))
         transport = self.session.transport
         if isinstance(transport, SimulatedTransport):
-            self.connect_btn.setText("断开连接" if transport.connected else "连接")
+            self.connect_btn.setText("连接自研机器狗")
         else:
             self.connect_btn.setText("连接" if transport.closed else "断开连接")
-        connectivity = "反馈在线" if state else "等待反馈"
+        if isinstance(transport, SeresUdpTransport) and not transport.closed and interface_fields(state):
+            connectivity = "反馈在线"
+        elif isinstance(transport, SeresUdpTransport) and transport.closed:
+            connectivity = "已离线"
+        else:
+            connectivity = "等待周期帧"
         self.device_state.setText(connectivity)
         self.footer_link.setText(f"{self.session.transport.label}   /   {connectivity}")
         phase = phase_label(runner)
@@ -725,8 +774,13 @@ class MainWindow(W.QMainWindow):
         self._finish_close(event)
 
     def _finish_close(self, event):
-        if isinstance(self.session.transport, SDKTransport):
-            self.session.transport.close()
+        transport = self.session.transport
+        if isinstance(transport, SDKTransport):
+            self.footer_phase.setText("正在确认桥接停止…")
+            transport.shutdown()
+        elif isinstance(transport, SeresUdpTransport):
+            self.footer_phase.setText("正在确认机器狗停止…")
+            transport.shutdown()
         super().closeEvent(event)
 
 
@@ -742,7 +796,8 @@ def main():
         warn(None, "无法打开应用数据目录", str(exc))
         return 1
     lock = C.QLockFile(str(data / "ControlDesk.lock"))
-    lock.setStaleLockTime(0)
+    # A live process keeps the lock. After a crash, allow a new window once the lock is 30 seconds old.
+    lock.setStaleLockTime(30_000)
     if not lock.tryLock(0):
         message = ("控制台已启动，请切回现有窗口。" if lock.error() == C.QLockFile.LockFailedError
                    else f"无法锁定应用数据目录：{data}")

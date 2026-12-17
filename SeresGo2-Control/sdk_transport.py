@@ -17,6 +17,8 @@ SDK_JOINTS = tuple(f"{leg}_{axis}_joint" for leg in ("FR", "FL", "RR", "RL")
 SDK_MODES = {0: "idle", 2: "pose", 3: "walk", 6: "lock",
              **{code: mode for mode, code in CONFIRMED_GO2_MODES.items()}}
 MAX_GO2_SPEED = 0.5
+ACROBATIC_MODES = frozenset(("front_flip", "back_flip", "left_flip", "front_pounce", "handstand"))
+SHUTDOWN_ID = 1 << 31
 DAMP_MODE = 7
 MOVEMENT = {
     "straight": (1, 0, 0), "reverse": (-1, 0, 0), "left": (0, 1, 0), "right": (0, -1, 0),
@@ -46,7 +48,7 @@ class LiveStatus:
 
 def bridge_command(host, path, interface, control):
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", interface):
-        raise ValueError("填写 Linux 中实际接入 Go2 的网卡名，例如 enp3s0")
+        raise ValueError("填写 Linux 上接入机器狗的网卡名，例如 enp3s0")
     if not PurePosixPath(path).is_absolute() or not re.fullmatch(r"/[A-Za-z0-9_./-]+", path):
         raise ValueError("桥接程序需填写 Linux 绝对路径，路径中不能有空格")
     args = [path, interface, *(["--control"] if control else [])]
@@ -69,11 +71,13 @@ def numeric(fields, count):
 
 
 class SDKTransport:
-    label = "Go2 真机 · SDK2"
+    label = "赛力斯机器狗"
+    provides_motion_feedback = True
 
     def __init__(self, argv, control=False):
         self.control = control
         self.enabled = False
+        self.acrobatic = False
         self.argv = argv
         self._closed = Event()
         self._hello = False
@@ -93,38 +97,44 @@ class SDKTransport:
         self._applied_step = None
         self._stationary = 0
         self._next_ping = 0.0
-        self._frame_error = False
+        self._process = None
+        self._shutdown_event = Event()
+        self._shutdown_code = None
         Thread(target=self._read, daemon=True).start()
 
     def _read(self):
         try:
             with subprocess.Popen(self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT,
+                                  stderr=subprocess.PIPE,
                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
+                self._process = process
                 Thread(target=self._write, args=(process,), daemon=True).start()
+                Thread(target=self._read_log, args=(process,), daemon=True).start()
                 for line in process.stdout:
                     try:
                         self._frame(line.decode("utf-8", errors="replace"), monotonic())
                     except ValueError as exc:
-                        if not self._frame_error:
-                            self._events.put(("异常", str(exc)))
-                            self._frame_error = True
+                        self._invalidate(str(exc))
                 if not self._closed.is_set():
-                    self._events.put(("通信", f"SDK2 桥接已断开（退出码 {process.wait()}）"))
+                    self._events.put(("通信", f"网关已断开（退出码 {process.wait()}）"))
         except OSError as exc:
-            self._events.put(("异常", f"SDK2 桥接启动失败：{exc}"))
+            self._events.put(("异常", f"网关启动失败：{exc}"))
         finally:
             self._closed.set()
 
     def _write(self, process):
         try:
-            while not self._closed.is_set():
+            while True:
                 try:
                     _, _, line = self._queue.get(timeout=0.1)
                 except Empty:
+                    if self._closed.is_set():
+                        break
                     continue
                 process.stdin.write((line + "\n").encode("ascii"))
                 process.stdin.flush()
+                if self._closed.is_set() and self._queue.empty():
+                    break
         except OSError:
             pass
         finally:
@@ -132,6 +142,20 @@ class SDKTransport:
                 process.stdin.close()
             except OSError:
                 pass
+
+    def _read_log(self, process):
+        for line in process.stderr:
+            text = line.decode("utf-8", errors="replace").strip()
+            if text:
+                self._events.put(("桥接", text[:240]))
+
+    def _invalidate(self, reason):
+        self._events.put(("异常", reason))
+        with self._lock:
+            self._state = None
+            self._motors = ()
+            self._stationary = 0
+            self._confirmed = None
 
     @property
     def closed(self):
@@ -149,7 +173,46 @@ class SDKTransport:
 
     def close(self):
         self.enabled = False
+        self.acrobatic = False
         self._closed.set()
+
+    def shutdown(self, timeout=2.5):
+        """Ask the bridge to stop the robot, wait for that acknowledgement, then close SSH."""
+        acknowledged = False
+        if self.control and self._hello and not self._closed.is_set():
+            self._shutdown_code = None
+            self._shutdown_event.clear()
+            try:
+                while True:
+                    try:
+                        self._queue.get_nowait()
+                    except Empty:
+                        break
+                self._enqueue(f"STOP {SHUTDOWN_ID}", 0)
+                acknowledged = self._shutdown_event.wait(timeout) and self._shutdown_code == 0
+            except OSError:
+                acknowledged = False
+            if not acknowledged:
+                self._events.put(("异常", "退出前未收到桥接停止应答"))
+        self.close()
+        process = self._process
+        if process is not None and process.poll() is None:
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    process.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+        return acknowledged
+
+    def set_acrobatic(self, enabled):
+        if enabled and not self.enabled:
+            raise ValueError("请先授权本次会话的行走控制。")
+        self.acrobatic = bool(enabled)
+        if self._hello and not self._closed.is_set():
+            self._enqueue(f"ARM 0 {1 if self.acrobatic else 0}", 1)
 
     def events(self):
         while not self._events.empty():
@@ -169,10 +232,12 @@ class SDKTransport:
                 return
             raise ValueError("真机行走需使用桥接支持的步态，速度参数须在 0.01–0.50 范围内。")
         if step.mode in VERBS:
-            if self.supports_sport:
-                return
-            raise ValueError("当前桥接不支持此动作，请更新 Linux 桥接程序。")
-        raise ValueError("Go2 SDK2 没有此工况对应的独立接口。")
+            if not self.supports_sport:
+                raise ValueError("当前桥接不支持此动作，请更新 Linux 桥接程序。")
+            if step.mode in ACROBATIC_MODES and not self.acrobatic:
+                raise ValueError("翻滚、倒立和前扑需在「设备连接」单独授权。")
+            return
+        raise ValueError("当前连接没有此工况对应的接口。")
 
     def can_sequence(self, step):
         return step.mode in ("stand", "walk", "damp", "crouch", "sit", "balance", "recover")
@@ -226,6 +291,8 @@ class SDKTransport:
         else:
             args = " ".join(f"{value:.6g}" for value in step.sdk_args)
             line = f"SPORT {command_id} {VERBS[step.mode]} {args}".rstrip()
+        if step.mode in ACROBATIC_MODES:
+            self._enqueue("ARM 0 1", 1)
         self._enqueue(line, 1)
 
     def stop(self, command_id, now):
@@ -249,8 +316,8 @@ class SDKTransport:
 
     def _frame(self, line, now):
         if not line.startswith("S2 "):
-            if line.strip() and not self._hello:
-                self._events.put(("桥接", line.strip()[:240]))
+            if line.strip():
+                raise ValueError(f"桥接输出了非协议数据：{line.strip()[:80]}")
             return
         fields = line.split()
         if len(fields) < 2:
@@ -263,8 +330,8 @@ class SDKTransport:
                 self.supports_damp = self._hello and self.control and "DAMP" in payload[2:]
                 self.supports_sport = self._hello and "SPORT" in payload[2:]
                 if not self._hello:
-                    raise ValueError("SDK2 桥接版本或权限不匹配")
-                self._events.put(("通信", "SDK2 握手成功，等待 DDS 状态"))
+                    raise ValueError("网关版本或权限不匹配")
+                self._events.put(("通信", "网关已连接，等待状态"))
             elif self._hello and kind == "L":
                 battery, motors = self._parse_low(payload, now)
                 self._battery, self._motors = battery, motors
@@ -272,14 +339,19 @@ class SDKTransport:
                 self._sport(payload, now)
             elif self._hello and kind == "ACK" and len(payload) == 2:
                 command_id, code = map(int, payload)
-                if self._pending and command_id == self._pending[0]:
+                if command_id == SHUTDOWN_ID:
+                    self._shutdown_code = code
+                    self._shutdown_event.set()
+                    self._events.put(("指令" if code == 0 else "异常",
+                                      "退出前桥接已执行停止" if code == 0 else f"退出前桥接停止返回 {code}"))
+                elif self._pending and command_id == self._pending[0]:
                     self._ack = command_id if code == 0 else 0
                     self._events.put(("指令" if code == 0 else "异常",
-                                      f"SDK2 指令 #{command_id} 返回 {code}"))
+                                      f"指令 #{command_id} 返回 {code}"))
             elif self._hello and kind == "VALUE" and len(payload) == 3:
                 command_id, key, value = payload
                 if key == "auto_recover" and value in ("0", "1"):
-                    self._events.put(("反馈", f"SDK2 #{int(command_id)} 自动恢复：{'开启' if value == '1' else '关闭'}"))
+                    self._events.put(("反馈", f"#{int(command_id)} 自动恢复：{'开启' if value == '1' else '关闭'}"))
 
     @staticmethod
     def _parse_low(payload, now):
@@ -289,7 +361,7 @@ class SDKTransport:
         for index, joint in enumerate(SDK_JOINTS):
             temperature, torque, angle, rate, lost = values[5 * index:5 * index + 5]
             motors.append(MotorFeedback(joint, now, temperature, torque, None,
-                                        "SDK2 低层反馈 · 温度测点未标注 · tau_est",
+                                        "网关低层反馈 · 温度测点未标注",
                                         angle, rate, int(lost)))
         return battery, tuple(motors)
 
@@ -300,7 +372,7 @@ class SDKTransport:
         stopped = speed <= 0.04 and abs(yaw) <= 0.08 and gait == 0
         active_mode = SDK_MODES.get(mode, "unknown")
         fresh_low = self._motors and now - self._motors[0].received_at <= STREAM_TIMEOUT
-        fault = f"Go2 运动错误码 {int(error)}" if error else ""
+        fault = f"运动错误码 {int(error)}" if error else ""
         if self._pending and self._ack == self._pending[0]:
             command, step = self._pending
             if step is None:
@@ -326,7 +398,7 @@ class SDKTransport:
             applied_gait = (applied.gait if self._matches_walk(applied, mode, gait, velocity, attitude[2], yaw)
                             else "unknown")
         if not fresh_low and self.enabled:
-            fault = fault or "Go2 低层反馈超时"
+            fault = fault or "低层反馈超时"
         self._sequence += 1
         self._state = RobotState(
             self._sequence, now, active_mode, "已停止" if stopped else "运动反馈", speed,

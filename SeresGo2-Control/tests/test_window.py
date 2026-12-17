@@ -8,7 +8,7 @@ from qtpy import QtGui as G
 from qtpy import QtWidgets as W
 
 import start
-from motion_control import PRESETS, ScenarioStore
+from motion_control import PRESETS, ScenarioStore, SimulatedTransport
 
 
 class WindowTests(unittest.TestCase):
@@ -27,8 +27,8 @@ class WindowTests(unittest.TestCase):
         self.addCleanup(clock.stop)
         self.window = self.open_window()
 
-    def open_window(self, legacy=None):
-        window = start.MainWindow(self.path, legacy=legacy)
+    def open_window(self, legacy=None, feedback=False):
+        window = start.MainWindow(self.path, SimulatedTransport(feedback=feedback), legacy=legacy)
         window.session.timer.stop()
         window.show()
         self.app.processEvents()
@@ -43,6 +43,10 @@ class WindowTests(unittest.TestCase):
         self.now += elapsed
         self.window.session.tick()
 
+    def confirming_window(self):
+        self.window = self.open_window(feedback=True)
+        return self.window
+
     def walk(self):
         self.window.navigator["robot"].click()
         self.window.manual.choice_buttons["walk"].click()
@@ -50,14 +54,25 @@ class WindowTests(unittest.TestCase):
         self.tick(0.4)
         self.assertEqual(self.window.footer_phase.text(), "手动运行中")
 
+    def test_motion_is_not_marked_running_without_feedback(self):
+        window = self.window
+        window.go_to("robot")
+        self.assertFalse(window.manual.send.isEnabled())
+        self.assertEqual(window.manual.hint.text(), "没有运动状态反馈，不能把工况标成已运行。")
+        window.go_to("tests")
+        self.assertFalse(window.tests.run.isEnabled())
+        self.assertEqual(window.tests.run_hint.text(), "没有运动状态反馈，不能把工况标成已运行。")
+        self.assertEqual(window.footer_phase.text(), "就绪")
+
     def test_disconnect_during_manual_walk_blocks_motion_until_stop_ack(self):
+        self.confirming_window()
         self.walk()
-        self.window.connect_btn.click()
+        self.window.session.toggle_simulator()
         self.assertEqual(self.window.footer_phase.text(), "停止未确认")
         with patch("start.ask", return_value=False) as confirm_exit:
             self.assertFalse(self.window.close())
             confirm_exit.assert_called_once()
-        self.window.connect_btn.click()
+        self.window.session.toggle_simulator()
         self.assertFalse(self.window.manual.send.isEnabled())
         self.assertFalse(self.window.tests.run.isEnabled())
         self.assertEqual(self.window.stop_btn.text(), "重试停止")
@@ -68,6 +83,7 @@ class WindowTests(unittest.TestCase):
         self.assertTrue(self.window.manual.send.isEnabled())
 
     def test_close_during_motion_waits_for_confirmed_stop(self):
+        self.confirming_window()
         self.walk()
         self.assertFalse(self.window.close())
         self.assertTrue(self.window.isVisible())
@@ -76,6 +92,7 @@ class WindowTests(unittest.TestCase):
         self.assertFalse(self.window.isVisible())
 
     def test_timed_manual_turn_stops_after_duration(self):
+        self.confirming_window()
         self.window.navigator["robot"].click()
         manual = self.window.manual
         manual.choice_buttons["custom"].click()
@@ -94,6 +111,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.window.session.runner.phase, "done")
 
     def test_default_gaits_are_timed_and_stairs_cannot_send(self):
+        self.confirming_window()
         self.window.navigator["robot"].click()
         manual = self.window.manual
         runner = self.window.session.runner
@@ -127,15 +145,62 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(manual._selected_step().sdk_args, (0, 0.15, 0))
         self.assertFalse(manual.send.isEnabled())
 
+    def test_toolbar_opens_the_real_udp_link(self):
+        from seres_udp import SeresUdpTransport
+
+        window = self.window
+        with patch("diagnostics.warn") as warned:
+            window.devices.dog_host.setText("")
+            window.connect_btn.click()
+            self.assertTrue(warned.called)
+        self.assertIsInstance(window.session.transport, start.SimulatedTransport)
+        self.assertEqual(window._active_page, "devices")
+        window.devices.dog_host.setText("127.0.0.1")
+        window.devices.listen_port.setText("0")
+        window.connect_btn.click()
+        self.app.processEvents()
+        transport = window.session.transport
+        self.addCleanup(transport.close)
+        self.assertIsInstance(transport, SeresUdpTransport)
+        self.assertEqual(window.footer_link.text().split("/")[0].strip(), "赛力斯自研机器狗 · UDP")
+
+    def test_temperature_and_status_follow_the_sd1_fields(self):
+        window = self.window
+        window.go_to("telemetry")
+        headers = [window.telemetry.table.horizontalHeaderItem(i).text()
+                   for i in range(window.telemetry.table.columnCount())]
+        self.assertEqual(headers, ["关节", "温度 °C", "扭矩 N·m", "电流 A", "角度 rad", "角速度 rad/s"])
+        self.assertEqual(window.telemetry.table.rowCount(), 8)
+        self.assertTrue(all(item == "—" for item in (
+            window.telemetry.table.item(0, 1).text(), window.overview.metrics[1].text(),
+            window.overview.metrics[2].text(), window.inspector.speed.text(),
+        )))
+        self.assertEqual(set(window.inspector.signals), {"action", "phase", "velocity", "attitude", "fault"})
+        self.assertEqual(window.inspector.signals["action"].text(), "—")
+        self.assertEqual(window.manual.robot.motor_overlay.selector.count(), 8)
+
+    def test_case_editor_offers_only_confirmed_sd1_actions(self):
+        page = self.window.tests
+        names = [page.presets.itemText(i) for i in range(page.presets.count())]
+        self.assertIn("直立 → 行走 → 待机", names)
+        self.assertFalse(any(name.startswith(("跳跃", "转弯", "静步", "小跑", "节能", "趴下")) for name in names))
+        mode = page.table.cellWidget(0, 1)
+        gait = page.table.cellWidget(1, 2)
+        self.assertEqual([mode.itemData(i) for i in range(mode.count())], ["stand", "walk", "idle"])
+        self.assertEqual([mode.itemText(i) for i in range(mode.count())], ["直立保持", "行走", "待机"])
+        self.assertEqual(gait.currentData(), "straight")
+        self.assertEqual(gait.currentText(), "常速直行")
+        self.assertNotIn("turn", [gait.itemData(i) for i in range(gait.count())])
+
     def test_language_toggle_preserves_command_ids_and_log_filter(self):
         w = self.window
         w.go_to("robot")
         button = w.manual.choice_buttons["damp"]
         self.assertEqual(button.text(), "阻尼")
-        self.assertEqual(w.connect_btn.text(), "断开连接")
+        self.assertEqual(w.connect_btn.text(), "连接自研机器狗")
         w.language_btn.click()
         self.assertEqual(button.text(), "Damping")
-        self.assertEqual(w.connect_btn.text(), "Disconnect")
+        self.assertEqual(w.connect_btn.text(), "Connect SERES Dog")
         w.go_to("logs")
         w.logs.category.setCurrentIndex(w.logs.category.findText("Execution"))
         self.assertEqual(w.logs._filter()[0], "执行")
@@ -155,6 +220,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.open_window().inspector.log.count(), 0)
 
     def test_global_emergency_stop_requires_stop_confirmation_and_reset(self):
+        self.confirming_window()
         self.walk()
         runner = self.window.session.runner
         self.window.go_to("logs")
@@ -173,6 +239,7 @@ class WindowTests(unittest.TestCase):
         self.assertTrue(self.window.tests.run.isEnabled())
 
     def test_duplicate_and_run_single_step(self):
+        self.confirming_window()
         self.window.go_to("tests")
         page = self.window.tests
         page.table.selectRow(1)
@@ -188,6 +255,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(runner.phase, "running")
 
     def test_urdf_views_render_and_share_moving_feedback(self):
+        self.confirming_window()
         self.walk()
         manual, overview = self.window.manual.robot, self.window.overview.robot
         self.assertIsNotNone(manual.model, manual.toolTip())
@@ -202,7 +270,7 @@ class WindowTests(unittest.TestCase):
         self.window.navigator["overview"].click()
         self.assertTrue(overview.timer.isActive())
         self.assertFalse(manual.timer.isActive())
-        self.window.connect_btn.click()
+        self.window.session.toggle_simulator()
         self.assertIsNone(overview.state)
         self.assertEqual(overview.last_state.mode, "walk")
         self.assertFalse(overview.timer.isActive())

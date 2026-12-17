@@ -306,29 +306,12 @@ class MotionTransport(Protocol):
 class SimulatedTransport:
     label = "模拟设备"
 
-    def __init__(self):
+    def __init__(self, feedback=False):
         self.connected = True
+        self.provides_motion_feedback = feedback
         self._state = RobotState(0, 0, "idle", "待机", 0, (0, 0, 0), (0, 0, 0), True)
         self._pending: tuple[float, int, Step | None] | None = None
         self._last_poll: float | None = None
-        self._motor_temperatures = {name: 28.0 for name in MOTOR_NAMES}
-
-    def _motors(self, state, now, elapsed):
-        samples = []
-        moving = state.mode in ("walk", "jump")
-        load = (1.0 + state.speed * 0.6) if moving else 0.35 if state.mode == "stand" else 0.05
-        for index, joint in enumerate(MOTOR_NAMES):
-            joint_index = index % 3
-            phase = now * (10 if state.gait == "fast" else 7) + (index // 3) * math.pi
-            wave = math.sin(phase + joint_index * 0.65) if moving else 0.0
-            torque = load * (1.3, 4.5, -5.0)[joint_index] * (1 + 0.55 * wave)
-            current = abs(torque) / 1.4 + 0.15
-            target = 28 + current * current * 0.9
-            old = self._motor_temperatures[joint]
-            temperature = target + (old - target) * math.exp(-max(0, elapsed) / 80)
-            self._motor_temperatures[joint] = temperature
-            samples.append(MotorFeedback(joint, now, temperature, torque, current, "模拟数据"))
-        return tuple(samples)
 
     def poll(self, now: float) -> RobotState | None:
         if not self.connected:
@@ -357,7 +340,7 @@ class SimulatedTransport:
             attitude=(roll, pitch, yaw),
         )
         self._last_poll = now
-        if self._pending and now >= self._pending[0]:
+        if self.provides_motion_feedback and self._pending and now >= self._pending[0]:
             _, command_id, step = self._pending
             mode = step.mode if step else "idle"
             gait = step.gait if step else "straight"
@@ -368,8 +351,7 @@ class SimulatedTransport:
                 stopped=mode in STATIONARY_MODES,
             )
             self._pending = None
-        self._state = replace(state, sequence=state.sequence + 1, received_at=now,
-                              motors=self._motors(state, now, elapsed))
+        self._state = replace(state, sequence=state.sequence + 1, received_at=now, motors=())
         return self._state
 
     def send(self, command_id: int, step: Step, now: float):
@@ -380,7 +362,7 @@ class SimulatedTransport:
 
     def validate_step(self, step):
         if step.mode in GO2_ACTIONS:
-            raise ValueError("此动作通过 Go2 SDK2 执行，请连接并授权真机。")
+            raise ValueError("此动作需连接并授权真机后执行。")
 
     def stop(self, command_id: int, now: float):
         if not self.connected:
@@ -437,6 +419,8 @@ class Runner:
         )
 
     def can_switch(self, now: float) -> bool:
+        if not getattr(self.transport, "provides_motion_feedback", False):
+            return False
         return (
             not self.active and self.phase != "observing" and not self.stop_unconfirmed and not self.emergency_latched
             and getattr(self.transport, "enabled", True)

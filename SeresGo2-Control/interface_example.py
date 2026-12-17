@@ -11,7 +11,7 @@ from sdk_transport import SDKTransport, bridge_command
 
 def run_demo():
     """Run a complete scenario through the in-process simulator."""
-    runner = Runner(SimulatedTransport())
+    runner = Runner(SimulatedTransport(feedback=True))
     case = Scenario("接口调用演示", (Step("stand", 0, 1), Step("walk", 0.20, 1)))
     now = monotonic()
     runner.tick(now)
@@ -57,7 +57,7 @@ def main():
     read = commands.add_parser("read-sdk", help="read telemetry without requesting motion control")
     read.add_argument("--host", required=True, help="SSH destination, such as operator@192.168.123.100")
     read.add_argument("--path", required=True, help="absolute Linux path of the bridge binary")
-    read.add_argument("--interface", required=True, help="Linux network interface connected to the Go2")
+    read.add_argument("--interface", required=True, help="Linux network interface connected to the robot")
     args = parser.parse_args()
     try:
         result = run_demo() if args.command == "simulate" else read_sdk_snapshot(args.host, args.path, args.interface)

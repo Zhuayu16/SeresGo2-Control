@@ -89,7 +89,7 @@ class Go2Renderer:
 
     def _make_current(self):
         if not self.surface.isValid() or not self.context.makeCurrent(self.surface):
-            raise RuntimeError("Qt 无法启用 Go2 渲染上下文")
+            raise RuntimeError("Qt 无法启用机器狗渲染上下文")
 
     def _load_meshes(self):
         with np.load(DETAIL_MESH, allow_pickle=False) as meshes:
@@ -101,7 +101,7 @@ class Go2Renderer:
                 data = meshes[key][indices].tobytes()
                 buffer = O.QOpenGLBuffer()
                 if not buffer.create() or not buffer.bind():
-                    raise RuntimeError(f"无法上传 Go2 网格 {name}")
+                    raise RuntimeError(f"无法上传机器狗网格 {name}")
                 buffer.allocate(data, len(data))
                 buffer.release()
                 self.buffers[name] = buffer, len(indices)
@@ -119,11 +119,11 @@ class Go2Renderer:
                     fmt.setSamples(0)
                     framebuffer = O.QOpenGLFramebufferObject(width, height, fmt)
                 if not framebuffer.isValid():
-                    raise RuntimeError("无法建立 Go2 深度缓冲区")
+                    raise RuntimeError("无法建立机器狗深度缓冲区")
                 self.framebuffer = framebuffer
                 self.size = (width, height)
             if not self.framebuffer.bind():
-                raise RuntimeError("无法绑定 Go2 深度缓冲区")
+                raise RuntimeError("无法绑定机器狗深度缓冲区")
             self.gl.glViewport(0, 0, width, height)
             self.gl.glEnable(GL_DEPTH_TEST)
             self.gl.glClearColor(0, 0, 0, 0)

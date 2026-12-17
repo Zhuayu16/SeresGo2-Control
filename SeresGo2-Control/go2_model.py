@@ -202,7 +202,7 @@ def load_model():
                     continue
                 filename = mesh.attrib["filename"]
                 if not filename.startswith("package://go2_description/dae/"):
-                    raise ValueError(f"无法解析 Go2 网格 {filename}")
+                    raise ValueError(f"无法解析机器狗网格 {filename}")
                 stem = Path(filename).stem
                 matrix = origin(visual)
                 matrix[:3, :3] *= vector(mesh, "scale", "1 1 1")
@@ -210,5 +210,5 @@ def load_model():
                 colors = np.clip(meshes[f"{stem}_colors"], 0, 1) ** (1 / 2.2)
                 visuals.append(Visual(name, stem, matrix, points, meshes[f"{stem}_faces"], colors))
     if not visuals:
-        raise ValueError("URDF 中没有可显示的 Go2 网格")
+        raise ValueError("URDF 中没有可显示的机器狗网格")
     return Go2Model(root, tuple(joints), tuple(visuals))

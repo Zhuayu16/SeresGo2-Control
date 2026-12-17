@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sstream>
+#include <string>
 #include <unistd.h>
 
 using namespace std::chrono_literals;
@@ -38,8 +40,41 @@ struct Velocity {
     bool active() const { return x != 0 || y != 0 || yaw != 0; }
 };
 
+int protocol_fd = -1;
+std::string protocol_pending;
+bool protocol_ok = true;
+
+bool acrobatic_name(const std::string& name) {
+    return name == "FrontFlip" || name == "BackFlip" || name == "LeftFlip"
+        || name == "FrontPounce" || name == "HandStand";
+}
+
+bool flush_protocol() {
+    while (!protocol_pending.empty()) {
+        const ssize_t wrote = ::write(protocol_fd, protocol_pending.data(), protocol_pending.size());
+        if (wrote < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return false;
+            protocol_ok = false;
+            return false;
+        }
+        protocol_pending.erase(0, static_cast<size_t>(wrote));
+    }
+    return true;
+}
+
+void protocol_write(const std::string& line) {
+    if (!protocol_ok) return;
+    // Keep acknowledgements if the reader falls behind. Drop extra telemetry instead of tearing a line.
+    if (protocol_pending.size() > 65536 && (line.rfind("S2 S ", 0) == 0 || line.rfind("S2 L ", 0) == 0)) return;
+    protocol_pending.append(line);
+    protocol_pending.push_back('\n');
+    flush_protocol();
+}
+
 int go2_action(SportClient& client, const std::string& name, std::istringstream& args,
-               uint64_t id, bool& needs_stop) {
+               uint64_t id, bool& needs_stop, bool& airborne) {
+    airborne = false;
     using Command = int32_t (SportClient::*)();
     using Toggle = int32_t (SportClient::*)(bool);
     struct Action { const char* name; Command call; bool moves; };
@@ -67,6 +102,8 @@ int go2_action(SportClient& client, const std::string& name, std::istringstream&
     for (const auto& action : actions) {
         if (name == action.name && !(args >> extra)) {
             needs_stop = action.moves;
+            airborne = name == "FrontFlip" || name == "BackFlip" || name == "LeftFlip"
+                || name == "FrontPounce" || name == "FrontJump";
             return (client.*action.call)();
         }
     }
@@ -75,6 +112,7 @@ int go2_action(SportClient& client, const std::string& name, std::istringstream&
             int enabled;
             if (!(args >> enabled) || (enabled != 0 && enabled != 1) || args >> extra) return -1;
             needs_stop = flag.moves;
+            airborne = name == "HandStand" && enabled != 0;
             return (client.*flag.call)(enabled != 0);
         }
     }
@@ -93,7 +131,11 @@ int go2_action(SportClient& client, const std::string& name, std::istringstream&
     if (name == "AutoRecoverGet" && !(args >> extra)) {
         bool enabled = false;
         const int code = client.AutoRecoverGet(enabled);
-        if (code == 0) std::cout << "S2 VALUE " << id << " auto_recover " << enabled << std::endl;
+        if (code == 0) {
+            std::ostringstream value;
+            value << "S2 VALUE " << id << " auto_recover " << static_cast<int>(enabled);
+            protocol_write(value.str());
+        }
         return code;
     }
     return -1;
@@ -159,8 +201,8 @@ struct Topic {
 };
 
 void output(const std::ostringstream& packet) {
-    // SDK diagnostic output can share stdout. Only the prefixed lines are protocol data.
-    std::cout << packet.str() << '\n' << std::flush;
+    // Protocol bytes stay on the original stdout. SDK prints are moved to stderr.
+    protocol_write(packet.str());
 }
 
 template<class Values>
@@ -201,8 +243,10 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, request_shutdown);
     std::signal(SIGTERM, request_shutdown);
     std::signal(SIGHUP, request_shutdown);
-    const int flags = fcntl(STDOUT_FILENO, F_GETFL);
-    if (flags == -1 || fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK) == -1) return 1;
+    protocol_fd = dup(STDOUT_FILENO);
+    const int flags = protocol_fd < 0 ? -1 : fcntl(protocol_fd, F_GETFL);
+    if (flags < 0 || fcntl(protocol_fd, F_SETFL, flags | O_NONBLOCK) < 0
+        || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 1;
     try {
         unitree::robot::ChannelFactory::Instance()->Init(0, argv[1]);
         Topic<SportModeState_> sport_topic;
@@ -217,21 +261,26 @@ int main(int argc, char** argv) {
             client->SetTimeout(0.25f);
             client->Init();
         }
-        std::cout << "S2 HELLO 1 " << (client ? "control DAMP SPORT" : "readonly") << std::endl;
+        protocol_write(std::string("S2 HELLO 1 ") + (client ? "control DAMP SPORT" : "readonly"));
         uint64_t sport_sequence = 0, low_sequence = 0;
         Clock::time_point last_heartbeat = Clock::now(), next_publish{}, next_move{};
         Velocity velocity;
         bool sport_pending = false;
+        bool airborne = false;
+        bool acrobatic_armed = false;
         int expected_pose = -1;
         bool stop_pending = false;
         bool stand_pending = false;
         constexpr int damp_mode = 7;
+        constexpr auto velocity_lease = 700ms;
+        constexpr auto airborne_lease = 3000ms;
         std::string input;
         // If Windows closes the pipe, continue to the StopMove on exit instead of dying on SIGPIPE.
         auto stop_motion = [&]() {
             velocity = {};
             stand_pending = false;
             sport_pending = false;
+            airborne = false;
             expected_pose = -1;
             // A stationary robot in damping is already stopped. Preserve its damping mode.
             const int code = sport_topic.stationary(damp_mode) ? 0 : client->StopMove();
@@ -251,7 +300,13 @@ int main(int argc, char** argv) {
             float speed;
             if (client && verb == "STOP" && !(command >> extra)) {
                 code = stop_motion();
-            } else if (client && !stop_pending && Clock::now() - last_heartbeat < 700ms
+            } else if (client && verb == "ARM") {
+                int enabled;
+                if (command >> enabled && (enabled == 0 || enabled == 1) && !(command >> extra)) {
+                    acrobatic_armed = enabled == 1;
+                    code = 0;
+                }
+            } else if (client && !stop_pending && Clock::now() - last_heartbeat < velocity_lease
                        && sport_topic.healthy() && low_topic.healthy()) {
                 if (verb == "DAMP" && !(command >> extra)) {
                     if (!velocity.active() && !stand_pending && !sport_pending && sport_topic.stationary()) {
@@ -270,8 +325,11 @@ int main(int argc, char** argv) {
                     std::string name;
                     if (command >> name) {
                         bool needs_stop = false;
-                        code = go2_action(*client, name, command, id, needs_stop);
-                        sport_pending = needs_stop;
+                        bool requested_airborne = false;
+                        if (acrobatic_name(name) && !acrobatic_armed) code = -1;
+                        else code = go2_action(*client, name, command, id, needs_stop, requested_airborne);
+                        sport_pending = needs_stop && code == 0;
+                        airborne = requested_airborne && code == 0;
                         stop_pending = needs_stop && code != 0;
                         if (name == "StandDown") expected_pose = 5;
                         else if (name == "Sit") expected_pose = 10;
@@ -290,9 +348,12 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            std::cout << "S2 ACK " << id << ' ' << code << std::endl;
+            std::ostringstream ack;
+            ack << "S2 ACK " << id << ' ' << code;
+            protocol_write(ack.str());
         };
-        while (!interrupted && std::cout.good()) {
+        while (!interrupted && protocol_ok) {
+            flush_protocol();
             pollfd fd{STDIN_FILENO, POLLIN, 0};
             const int ready = poll(&fd, 1, 25);
             if (ready < 0) break;
@@ -315,7 +376,13 @@ int main(int argc, char** argv) {
             const auto now = Clock::now();
             if (client && (velocity.active() || stop_pending || stand_pending || sport_pending) && now >= next_move) {
                 next_move = now + 100ms;
-                if (stop_pending || now - last_heartbeat > 700ms || !sport_topic.healthy() || !low_topic.healthy()) {
+                const bool streams_ok = sport_topic.healthy() && low_topic.healthy();
+                const auto silent = now - last_heartbeat;
+                // Velocity keeps the short lease. A flip or handstand is left to finish through a brief dropout.
+                const bool interrupt = stop_pending
+                    || (airborne ? silent > airborne_lease
+                                 : silent > velocity_lease || !streams_ok);
+                if (interrupt && (velocity.active() || stop_pending || stand_pending || sport_pending)) {
                     stop_motion();
                     // Discard buffered commands by closing the session on automatic stopping.
                     break;

@@ -1,6 +1,6 @@
 <h1 align="center">SERES Go2 四足机器狗测试控制台</h1>
 
-<p align="center">Unitree Go2 的 Windows 上位机，集成三维预览、运动控制、工况编排、热管理监控和运行日志。</p>
+<p align="center">赛力斯四足机器狗的 Windows 上位机，集成三维预览、运动控制、工况编排、热管理监控和运行日志。</p>
 
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
@@ -37,7 +37,7 @@ python .\SeresGo2-Control\start.py
 | **实时遥测** | 查看机器人运动状态、位置、姿态、IMU、足端力原始值、电池数据和 12 路关节反馈。 |
 | **机器狗控制 / 运动控制** | 选择方向、步态、姿态或阻尼工况。真机根据桥接能力提供交互动作和设备设置。 |
 | **机器狗控制 / 测试管理** | 编排多步骤用例，设置运动模式、步态、速度、持续时间和循环次数。支持保存、试跑单步和运行完整用例。 |
-| **机器狗控制 / 设备连接** | 设置 Go2 SDK2 网关、UT3200 温度仪或项目 UDP 监听。 |
+| **机器狗控制 / 设备连接** | 设置机器狗网关、UT3200 温度仪或 UDP 监听。 |
 | **机器狗控制 / 运行日志** | 按来源和类别查看连接、指令、反馈和异常，支持筛选与导出 CSV。右侧执行记录按本次会话展示。 |
 | **热管理监控** | 独立启停机器狗 UDP、UT3200 和 PRE203 热像仪采集，查看曲线和视频，保存 CSV。 |
 
@@ -57,12 +57,12 @@ python .\SeresGo2-Control\start.py
 ## 真机接入
 
 ```text
-Windows 控制台 ── SSH ── Linux 桥接 ── Unitree SDK2 DDS ── Go2
+Windows 控制台 ── SSH ── Linux 桥接 ── 赛力斯机器狗
       ├── Windows 串口 ── UT3200 温度仪
-      └── UDP 监听 ◀──── 项目设备报文
+      └── UDP 8090/8091 ◀──▶ 赛力斯自研机器狗 SD1
 ```
 
-1. 在与 Go2 同网的 Linux 网关上，使用官方 Unitree SDK2 构建 `seres_go2_bridge`。 [桥接构建步骤](SeresGo2-Control/README.md#go2-真机接入) · [Unitree SDK2](https://github.com/unitreerobotics/unitree_sdk2)
+1. 在与机器狗同网的 Linux 网关上构建 `seres_go2_bridge`。 [桥接构建步骤](SeresGo2-Control/README.md#go2-真机接入)
 2. 在「设备连接」填写 SSH 地址、桥接程序绝对路径和 Go2 数据网卡。先使用只读连接，确认运动和低层 DDS 均在线。
 3. 现场准备好后，再申请本次会话运动授权。首次联调按站立、停止、短时低速直行的顺序核对指令与实体反馈。
 
@@ -71,7 +71,7 @@ Windows 控制台 ── SSH ── Linux 桥接 ── Unitree SDK2 DDS ── 
 | `rt/sportmodestate` | 运动模式、步态、错误码、位置、速度、姿态、IMU 和足端力原始值 |
 | `rt/lowstate` | 电量、母线电压和电流、12 路关节角度、角速度、电机温度、估算扭矩 `tau_est` |
 | UT3200 | 通过 Windows 串口读取配置启用的测温通道，默认 CH1–CH4 |
-| 项目 UDP | 接收源地址和原始逗号分隔字段，业务字段映射等待设备方确认 |
+| 自研机器狗 UDP | SD1 报文。本机 8090 收状态，机器狗 8091 收直立、直行和停止指令 |
 
 SDK 应答和动作确认在界面及日志中分别记录。具备对应反馈的工况由 DDS 状态确认，仅有应答的动作交由现场核对。Linux 桥接部署、真机动作及 UT3200 实机采集需按目标设备验收。
 
@@ -81,7 +81,7 @@ SDK 应答和动作确认在界面及日志中分别记录。具备对应反馈�
 | --- | --- |
 | [start.py](SeresGo2-Control/start.py) | 启动窗口、连接各页面、管理设备会话 |
 | [motion_control.py](SeresGo2-Control/motion_control.py) | 定义工况、测试用例、反馈状态和执行器 |
-| [sdk_transport.py](SeresGo2-Control/sdk_transport.py) · [bridge](SeresGo2-Control/bridge) | Windows 至 Linux 的通讯与 Go2 SDK2 调用 |
+| [sdk_transport.py](SeresGo2-Control/sdk_transport.py) · [bridge](SeresGo2-Control/bridge) | Windows 至 Linux 网关的通讯 |
 | [project_inputs.py](SeresGo2-Control/project_inputs.py) | UT3200 串口及项目 UDP 采集 |
 | [interface_example.py](SeresGo2-Control/interface_example.py) | 可复用的本地模拟流程与只读遥测示例 |
 
@@ -105,4 +105,4 @@ python -m PyInstaller --noconfirm .\SeresGo2-Control\SeresGo2-Control.spec
 
 ## 第三方资源
 
-模型网格与 SDK 沿用各自的上游许可。SERES 标识用于项目界面展示。 [Go2 模型网格许可](SeresGo2-Control/assets/go2/LICENSE) · [Unitree SDK2 许可](https://github.com/unitreerobotics/unitree_sdk2/blob/main/LICENSE)
+模型网格与通信库沿用各自的上游许可。赛力斯标识用于项目界面展示。 [模型网格许可](SeresGo2-Control/assets/go2/LICENSE)

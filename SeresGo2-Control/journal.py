@@ -95,7 +95,7 @@ class LogPage(W.QWidget):
         self.table.setUpdatesEnabled(True)
 
     def _export(self):
-        path, _ = W.QFileDialog.getSaveFileName(self, "导出运行日志", "Go2-运行日志.csv", "CSV (*.csv)")
+        path, _ = W.QFileDialog.getSaveFileName(self, "导出运行日志", "运行日志.csv", "CSV (*.csv)")
         if not path:
             return
         try:

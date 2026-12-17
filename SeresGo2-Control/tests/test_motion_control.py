@@ -9,7 +9,7 @@ from motion_control import PRESETS, Runner, ScenarioStore, SimulatedTransport, S
 
 class RunnerTests(unittest.TestCase):
     def setUp(self):
-        self.transport = SimulatedTransport()
+        self.transport = SimulatedTransport(feedback=True)
         self.runner = Runner(self.transport)
         self.runner.tick(1.0)
 

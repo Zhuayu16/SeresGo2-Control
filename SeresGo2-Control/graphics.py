@@ -70,7 +70,7 @@ class RobotView(W.QWidget):
         self.timer.setInterval(33)
         self.timer.timeout.connect(self.update)
         self.setMinimumSize(420, 280)
-        self.setAccessibleName("Go2 URDF 运动模拟")
+        self.setAccessibleName("机器狗运动模拟")
         try:
             self.model = load_model()
         except (OSError, ParseError, ValueError, KeyError, BadZipFile) as exc:
@@ -209,7 +209,7 @@ class RobotView(W.QWidget):
         painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
         if self.model is None:
             painter.setPen(G.QColor(p["red"]))
-            painter.drawText(self.rect(), C.Qt.AlignCenter, display("Go2 模型加载失败 · 悬停查看原因", language))
+            painter.drawText(self.rect(), C.Qt.AlignCenter, display("模型加载失败 · 悬停查看原因", language))
             return
 
         width, height = max(1, self.width()), max(1, self.height())
@@ -242,7 +242,7 @@ class RobotView(W.QWidget):
         painter.setPen(G.QColor(p["muted"]))
         painter.drawText(
             self.rect().adjusted(12, 9, -12, -10), C.Qt.AlignTop | C.Qt.AlignLeft,
-            f"Go2 URDF  /  {display('原始网格' if renderer else '兼容预览', language)}",
+            f"{display('机器狗模型', language)}  /  {display('原始网格' if renderer else '兼容预览', language)}",
         )
         painter.drawText(self.rect().adjusted(12, 9, -12, -10), C.Qt.AlignTop | C.Qt.AlignRight,
                          display("点击关节查看电机 · 拖动旋转", language))
@@ -319,7 +319,7 @@ class SpeedPlot(W.QWidget):
     def __init__(self):
         super().__init__()
         self.setMinimumHeight(132)
-        self.setAccessibleName("最近 30 秒的模拟速度曲线")
+        self.setAccessibleName("最近 30 秒的纵向速度")
         self.colors = PALETTES["dark"]
         self.samples = ()
         self.now = 0.0

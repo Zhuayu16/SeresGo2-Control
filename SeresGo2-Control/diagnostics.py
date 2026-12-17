@@ -8,6 +8,7 @@ from motion_control import MOTOR_NAMES, SimulatedTransport
 from pages import ask, heading, warn
 from project_inputs import InputReader
 from sdk_transport import SDKTransport, bridge_command
+from seres_udp import COMMAND_PORT, LISTEN_PORT, PROTOCOL_JOINTS, SeresUdpTransport, interface_fields
 
 
 def number(value, places=2, suffix=""):
@@ -56,20 +57,19 @@ class TelemetryPage(W.QWidget):
         super().__init__()
         root = W.QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.addLayout(heading("实时遥测", "查看运动状态、供电、惯性测量和各关节反馈。"))
+        root.addLayout(heading("实时遥测", "查看 SD1 动作、速度、姿态、电源和关节帧。"))
         summary, layout = card()
-        self.source = text("等待设备反馈", "accent")
+        self.source = text("等待 SD1 周期帧", "accent")
         layout.addWidget(self.source)
-        grid, self.values = metrics(("地面速度", "机体高度", "横滚 / 俯仰 / 偏航（°）", "电池电量",
-                                     "总线电压 / 电流", "运动模式 / 步态代码", "机体速度 XYZ（m/s）",
-                                     "陀螺仪 XYZ（rad/s）", "加速度 XYZ（m/s²）", "足端力原始值",
-                                     "位置 XYZ（m）", "偏航角速度"))
+        grid, self.values = metrics(("动作", "阶段", "纵向速度", "侧向速度", "偏航角速度",
+                                     "姿态 R/P/Y · °", "故障", "电量 / 电压 / 电流"))
         layout.addLayout(grid)
         root.addWidget(summary)
         joints, layout = card()
         layout.addWidget(text("关节电机", "section"))
-        layout.addWidget(text("SDK2 真机温度的测点类型未标注。扭矩为估算值 tau_est。", "muted"))
-        self.table = table(("关节", "温度 °C", "扭矩 N·m", "电流 A", "角度 rad", "角速度 rad/s", "lost 原始值"))
+        self.motor_note = text("关节温度、扭矩、电流、角度和角速度按 SD1 关节帧显示。未收到的测点保持空白。", "muted")
+        layout.addWidget(self.motor_note)
+        self.table = table(("关节", "温度 °C", "扭矩 N·m", "电流 A", "角度 rad", "角速度 rad/s"))
         self.table.horizontalHeader().setSectionResizeMode(0, W.QHeaderView.ResizeToContents)
         self.table.setMinimumHeight(340)
         layout.addWidget(self.table)
@@ -77,40 +77,31 @@ class TelemetryPage(W.QWidget):
         root.addStretch(1)
 
     def update_data(self, state, transport, now):
-        live = state.telemetry if state else None
-        if state:
-            self.source.setText(f"{transport.label}   ·   {max(0, (now - state.received_at) * 1000):.0f} ms")
+        fields = interface_fields(state)
+        if fields is None:
+            self.source.setText("等待 SD1 周期帧")
+            details = ("—",) * 8
+            readings = {}
         else:
-            self.source.setText(f"{transport.label}   ·   等待有效运动反馈")
-        def vector(values):
-            return " / ".join(number(value) for value in values)
-
-        details = [number(state.speed, 2, " m/s") if state else "—", "—",
-                   vector(state.attitude) if state else "—"] + ["—"] * 9
-        motors = state.motors if state else ()
-        battery = (None,) * 3
-        if isinstance(transport, SDKTransport):
-            battery, motors = transport.low_snapshot(now)
-            details[3:5] = [number(battery[0], 0, "%"),
-                            f"{number(battery[1], 1, ' V')} / {number(battery[2], 2, ' A')}"]
-        if state:
-            details[10] = vector(state.position)
-        if live:
-            details[1] = number(live.height, 3, " m")
-            details[5:] = [f"{live.mode} / {live.gait}", vector(live.velocity), vector(live.gyroscope),
-                           vector(live.acceleration), " / ".join(map(str, live.foot_force)),
-                           vector(state.position), number(live.yaw_rate, 2, " rad/s")]
+            self.source.setText(f"{transport.label}   ·   {max(0, (now - state.received_at) * 1000):.0f} ms")
+            attitude = " / ".join(number(value, 1) for value in fields["attitude"])
+            power = " / ".join((number(fields["soc"], 0, "%"), number(fields["voltage"], 1, " V"),
+                                number(fields["current"], 2, " A")))
+            details = (fields["action"] or "—", fields["phase"] or "—",
+                       number(fields["vx"], 2, " m/s"), number(fields["vy"], 2, " m/s"),
+                       number(fields["vyaw"], 3, " rad/s"), attitude, fields["fault"] or "—", power)
+            readings = fields["motors"]
         for label, value in zip(self.values, details):
             label.setText(value)
-        readings = {motor.joint: motor for motor in motors}
         rows = []
-        for key, name in MOTOR_NAMES.items():
+        for key, _name in PROTOCOL_JOINTS:
             motor = readings.get(key)
+            label = MOTOR_NAMES[key]
             if motor is None:
-                rows.append((name, *("—",) * 6))
+                rows.append((label, *("—",) * 5))
             else:
-                rows.append((name, number(motor.temperature, 1), number(motor.torque), number(motor.current),
-                             number(motor.angle, 3), number(motor.angular_velocity), number(motor.lost, 0)))
+                rows.append((label, number(motor.temperature, 1), number(motor.torque), number(motor.current),
+                             number(motor.angle, 3), number(motor.angular_velocity, 3)))
         set_rows(self.table, rows)
 
 
@@ -125,9 +116,9 @@ class DevicesPage(W.QWidget):
         root = W.QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(12)
-        root.addLayout(heading("设备连接", "配置 Go2 SDK2 网关、温度仪和项目 UDP 数据流。"))
+        root.addLayout(heading("设备连接", "配置机器狗网关、温度仪和 UDP。"))
         panel, body = card()
-        body.addWidget(text("Unitree Go2 · SDK2 DDS", "section"))
+        body.addWidget(text("赛力斯机器狗", "section"))
         self.link_state = text("当前使用模拟设备", "accent")
         self.link_state.setWordWrap(True)
         body.addWidget(self.link_state)
@@ -137,7 +128,7 @@ class DevicesPage(W.QWidget):
         form = W.QFormLayout()
         form.addRow("Linux 网关 SSH", self.host)
         form.addRow("桥接程序路径", self.path)
-        form.addRow("Go2 数据网卡", self.interface)
+        form.addRow("数据网卡", self.interface)
         body.addLayout(form)
         self.control = W.QCheckBox("本次连接允许申请运动控制")
         body.addWidget(self.control)
@@ -145,8 +136,10 @@ class DevicesPage(W.QWidget):
                                 action("返回模拟", self._simulate), action("诊断日志", lambda: self.window().go_to("logs")),
                                 None))
         self.arm = action("授权本次会话运动控制", self._arm)
+        self.arm_acrobatic = action("授权翻滚、倒立与前扑", self._arm_acrobatic)
         body.addWidget(self.arm)
-        tip = text("默认只读。授权后按桥接版本启用 Go2 动作。SDK 应答与设备反馈分别显示。", "muted")
+        body.addWidget(self.arm_acrobatic)
+        tip = text("默认只读。行走和常规动作使用本次会话授权。翻滚、倒立和前扑需要另一次授权。", "muted")
         tip.setWordWrap(True)
         body.addWidget(tip)
         root.addWidget(panel)
@@ -167,13 +160,19 @@ class DevicesPage(W.QWidget):
         root.addWidget(panel)
 
         panel, body = card()
-        body.addWidget(text("项目自定义 UDP 数据", "section"))
-        self.address = self._field("udp-address", "0.0.0.0")
-        self.udp_port = self._field("udp-port", "8080")
-        self.udp_port.setMaximumWidth(80)
-        self.udp_button = action("开始监听", self._udp)
-        body.addLayout(controls(text("监听地址"), self.address, self.udp_port, self.udp_button, None))
-        self.udp_status = text("未监听 · 收到的字段按报文顺序显示", "muted")
+        body.addWidget(text("赛力斯自研机器狗 · UDP", "section"))
+        self.dog_host = self._field("dog-host", "", "例如 192.168.1.50")
+        self.command_port = self._field("dog-port", str(COMMAND_PORT))
+        self.listen_port = self._field("listen-port", str(LISTEN_PORT))
+        self.command_port.setMaximumWidth(80)
+        self.listen_port.setMaximumWidth(80)
+        self.dog_button = action("连接自研机器狗", self._connect_dog, "primary")
+        body.addLayout(controls(text("机器狗地址"), self.dog_host, self.dog_button, None))
+        body.addLayout(controls(text("指令端口"), self.command_port, text("监听端口"), self.listen_port, None))
+        note = text("行走、站立和停止走 SD1。状态收在本机 8090，指令发往机器狗 8091。热管理仍用 8080。", "muted")
+        note.setWordWrap(True)
+        body.addWidget(note)
+        self.udp_status = text("未连接 · 授权后才能下发动作", "muted")
         self.udp_status.setWordWrap(True)
         body.addWidget(self.udp_status)
         self.udp_payload = W.QPlainTextEdit()
@@ -195,7 +194,7 @@ class DevicesPage(W.QWidget):
                                   self.interface.text().strip(), self.control.isChecked())
             self.session.select_sdk(argv, self.control.isChecked())
         except ValueError as exc:
-            warn(self, "连接 Go2", str(exc))
+            warn(self, "连接机器狗", str(exc))
 
     def _simulate(self):
         try:
@@ -203,22 +202,63 @@ class DevicesPage(W.QWidget):
         except ValueError as exc:
             warn(self, "切换设备", str(exc))
 
+    def _connect_dog(self):
+        try:
+            self.session.select_transport(SeresUdpTransport(
+                self.dog_host.text().strip(), self.command_port.text().strip(), self.listen_port.text().strip()))
+        except ValueError as exc:
+            warn(self, "连接自研机器狗", str(exc))
+
     def _arm(self):
         transport = self.session.transport
-        if not isinstance(transport, SDKTransport):
+        if not isinstance(transport, (SDKTransport, SeresUdpTransport)):
             return
         if transport.enabled:
             if self.session.runner.active or self.session.runner.manual_motion or self.session.runner.stop_unconfirmed:
                 warn(self, "解除授权", "请先完成停止确认。")
                 return
+            if isinstance(transport, SDKTransport):
+                try:
+                    transport.set_acrobatic(False)
+                except OSError as exc:
+                    warn(self, "解除授权", str(exc))
+                    return
             transport.enabled = False
             self.session.record("设备", "本次会话运动授权已解除")
-        elif ask(self, "授权真机运动", "确认机器人周围已清空，且现场人员可操作遥控器停止。是否授权本次会话？"):
+        elif ask(self, "授权真机运动", "确认机器人周围已清空，且现场人员可以急停。是否授权本次会话？"):
+            self.session.tick()
+            state = self.session.state
+            if transport.healthy(self.session.now) and state and state.stopped and not state.fault:
+                transport.enabled = True
+                self.session.record("设备", "本次会话运动授权已开启")
+        self.session.tick()
+
+    def _arm_acrobatic(self):
+        transport = self.session.transport
+        if not isinstance(transport, SDKTransport) or not transport.enabled:
+            return
+        runner = self.session.runner
+        if transport.acrobatic:
+            if runner.active or runner.manual_motion or runner.stop_unconfirmed:
+                warn(self, "解除翻滚授权", "请先完成停止确认。")
+                return
+            try:
+                transport.set_acrobatic(False)
+            except OSError as exc:
+                warn(self, "解除翻滚授权", str(exc))
+                return
+            self.session.record("设备", "翻滚、倒立与前扑授权已解除")
+        elif ask(self, "授权翻滚、倒立与前扑",
+                 "确认周围空间足够完成翻滚、倒立或前扑，且现场可以急停。是否单独授权？"):
             self.session.tick()
             state = self.session.state
             if transport.healthy(self.session.now) and state and state.stopped:
-                transport.enabled = True
-                self.session.record("设备", "本次会话运动授权已开启")
+                try:
+                    transport.set_acrobatic(True)
+                except OSError as exc:
+                    warn(self, "授权翻滚、倒立与前扑", str(exc))
+                    return
+                self.session.record("设备", "翻滚、倒立与前扑已单独授权")
         self.session.tick()
 
     def input_active(self, kind):
@@ -246,16 +286,6 @@ class DevicesPage(W.QWidget):
         else:
             warn(self, "连接温度仪", "填写仪器所在的串口。")
 
-    def _udp(self):
-        try:
-            port = int(self.udp_port.text())
-            if not 1 <= port <= 65535:
-                raise ValueError
-        except ValueError:
-            warn(self, "UDP 数据", "填写 1 到 65535 之间的端口。")
-            return
-        self._toggle_reader("UDP", self.address.text().strip(), port)
-
     def update_data(self, now):
         transport = self.session.transport
         state = self.session.state
@@ -263,19 +293,60 @@ class DevicesPage(W.QWidget):
             if transport.closed:
                 link = "桥接已断开 · 请查看运行日志"
             elif not transport.handshake:
-                link = "正在建立 SSH / SDK2 桥接"
+                link = "正在建立网关连接"
             else:
                 low = bool(transport.low_snapshot(now)[1])
                 links = f"运动 DDS {'在线' if state else '等待'}  /  低层 DDS {'在线' if low else '等待'}"
-                access = "控制已授权" if transport.enabled else "监测中"
+                if transport.acrobatic:
+                    access = "控制已授权 · 翻滚已授权"
+                else:
+                    access = "控制已授权" if transport.enabled else "监测中"
                 link = f"{links}  ·  {access}"
             can_arm = transport.control and ((transport.healthy(now) and state and state.stopped) or transport.enabled)
             self.arm.setEnabled(bool(can_arm))
             self.arm.setText("解除运动授权" if transport.enabled else "授权本次会话运动控制")
+            can_acrobatic = transport.enabled and (
+                transport.acrobatic or (transport.healthy(now) and state and state.stopped))
+            self.arm_acrobatic.setEnabled(bool(can_acrobatic))
+            self.arm_acrobatic.setText("解除翻滚授权" if transport.acrobatic else "授权翻滚、倒立与前扑")
+        elif isinstance(transport, SeresUdpTransport):
+            ready = transport.healthy(now) and state and state.stopped and not state.fault
+            if transport.closed:
+                link = "自研机器狗 UDP 已断开 · 请查看运行日志"
+            elif state and state.fault == "链路中断":
+                link = "链路中断 · 已发送停止"
+            elif transport.linked(now):
+                link = f"SD1 在线  ·  {'控制已授权' if transport.enabled else '监测中'}"
+            else:
+                link = "正在等待 SD1 周期帧"
+            self.arm.setEnabled(bool(transport.enabled or ready))
+            self.arm.setText("解除运动授权" if transport.enabled else "授权本次会话运动控制")
+            self.arm_acrobatic.setEnabled(False)
+            self.arm_acrobatic.setText("授权翻滚、倒立与前扑")
         else:
             link = "当前使用模拟设备"
             self.arm.setEnabled(False)
+            self.arm_acrobatic.setEnabled(False)
+            self.arm_acrobatic.setText("授权翻滚、倒立与前扑")
         self.link_state.setText(link)
+        dog = transport if isinstance(transport, SeresUdpTransport) else None
+        connected = dog is not None and not dog.closed
+        self.dog_button.setText("重新连接" if dog is not None else "连接自研机器狗")
+        self.dog_host.setEnabled(not connected)
+        self.command_port.setEnabled(not connected)
+        self.listen_port.setEnabled(not connected)
+        if dog is None:
+            dog_status = "未连接 · 授权后才能下发动作"
+            payload = ""
+        elif dog.closed:
+            dog_status = "已断开 · 请查看运行日志"
+            payload = dog.frame_text()
+        else:
+            dog_status = link
+            payload = dog.frame_text()
+        self.udp_status.setText(dog_status)
+        if self.udp_payload.toPlainText() != payload:
+            self.udp_payload.setPlainText(payload)
         for kind, reader in self.readers.items():
             alive = reader.thread.is_alive()
             sample = reader.sample if alive else None
@@ -292,17 +363,6 @@ class DevicesPage(W.QWidget):
                 values = sample[1] if fresh else ()
                 set_rows(self.serial_table, [(signal['name'], number(values[signal['ch'] - 1], 1)
                                              if signal['ch'] <= len(values) else "—") for signal in reader.channels])
-            else:
-                self.udp_button.setText("停止监听" if alive else "开始监听")
-                self.address.setEnabled(not alive)
-                self.udp_port.setEnabled(not alive)
-                self.udp_status.setText(status)
-                payload = ""
-                if fresh:
-                    sender, fields = sample[1]
-                    payload = f"{sender}\n" + "\n".join(f"{index}  {field}" for index, field in enumerate(fields, 1))
-                if self.udp_payload.toPlainText() != payload:
-                    self.udp_payload.setPlainText(payload)
 
     def close_readers(self):
         for reader in self.readers.values():

@@ -19,6 +19,7 @@ lateral = 0
 yaw = 0
 damp = False
 pose = 1
+armed = False
 for line in sys.stdin.buffer:
     if line.endswith(b"\r\n"):
         raise ValueError("bridge protocol expects LF")
@@ -28,8 +29,15 @@ for line in sys.stdin.buffer:
         velocity = 0
         print("S2 ACK " + command[1] + " 0", flush=True)
         continue
+    if command[0] == "ARM":
+        armed = command[2] == "1"
+        print("S2 ACK " + command[1] + " 0", flush=True)
+        continue
     if command[0] == "SPORT":
-        assert command[2] in ("Hello", "Sit")
+        if command[2] in ("FrontFlip", "BackFlip", "LeftFlip", "FrontPounce", "HandStand"):
+            assert armed
+        else:
+            assert command[2] in ("Hello", "Sit")
         assert not velocity and not lateral
         if command[2] == "Sit":
             pose = 10
@@ -166,6 +174,60 @@ class SDKTransportTests(unittest.TestCase):
         self.wait_until(runner, lambda: runner.phase == "running" and runner.index == 1)
         self.assertEqual(runner.state.mode, "sit")
         self.assertTrue(any("切换工况前停止步态，已确认设备停止" in entry for _, entry in runner.events))
+
+    def test_flip_requires_separate_authorization(self):
+        transport, runner = self.start_bridge(True, sport=True)
+        self.wait_until(runner, lambda: runner.state is not None)
+        transport.enabled = True
+        with self.assertRaisesRegex(ValueError, "单独授权"):
+            runner.switch(Step("front_flip", 0, 1), time.monotonic())
+        transport.set_acrobatic(True)
+        runner.switch(Step("front_flip", 0, 1), time.monotonic())
+        self.wait_until(runner, lambda: runner.phase == "observing")
+
+    def test_shutdown_waits_for_stop_acknowledgement(self):
+        transport, runner = self.start_bridge(True)
+        self.wait_until(runner, lambda: runner.state is not None)
+        transport.enabled = True
+        self.assertTrue(transport.shutdown(timeout=2))
+        self.assertTrue(transport.closed)
+        self.assertTrue(any(detail == "退出前桥接已执行停止" for _, detail in transport.events()))
+
+    def test_non_protocol_frames_invalidate_state_and_stay_logged(self):
+        script = r'''
+import sys
+print("bridge log", file=sys.stderr, flush=True)
+print("S2 HELLO 1 control", flush=True)
+phase = 0
+low = "S2 L 67 29 1.2 " + " ".join("40 0 0 0 0" for _ in range(12))
+sport = "S2 S " + " ".join(["1", "0", "0", "0.33", "0"] + ["0"] * 19)
+for line in sys.stdin.buffer:
+    command = line.decode("ascii").split()
+    if not command or command[0] != "PING":
+        continue
+    phase += 1
+    if phase == 1:
+        print(low, flush=True)
+        print(sport, flush=True)
+    else:
+        print("not-a-frame", flush=True)
+        print("also-bad", flush=True)
+'''
+        transport = SDKTransport([sys.executable, "-u", "-c", script, "control"], True)
+        self.addCleanup(transport.close)
+        runner = Runner(transport)
+        seen = []
+
+        def connected():
+            seen.extend(transport.events())
+            return runner.state is not None and any(kind == "桥接" and detail == "bridge log" for kind, detail in seen)
+
+        self.wait_until(runner, connected)
+        self.wait_until(runner, lambda: runner.state is None)
+        seen.extend(transport.events())
+        errors = [detail for kind, detail in seen if kind == "异常"]
+        self.assertGreaterEqual(len(errors), 2)
+        self.assertTrue(all(detail.startswith("桥接输出了非协议数据") for detail in errors))
 
 
 class InputAndJournalTests(unittest.TestCase):

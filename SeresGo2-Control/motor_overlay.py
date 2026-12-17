@@ -7,6 +7,7 @@ from qtpy import QtWidgets as W
 
 from localization import display
 from motion_control import MOTOR_NAMES, Runner
+from seres_udp import PROTOCOL_JOINTS, READING_SOURCE
 
 
 def motor_status(state, sample):
@@ -37,7 +38,8 @@ class MotorOverlay(W.QFrame):
         layout.setSpacing(5)
         self.selector = W.QComboBox()
         self.selector.setAccessibleName("预览电机选择")
-        for joint, name in MOTOR_NAMES.items():
+        for joint, _name in PROTOCOL_JOINTS:
+            name = MOTOR_NAMES[joint]
             self.selector.addItem(f"{joint[:2]}  {name}", joint)
         self.selector.currentIndexChanged.connect(self._select)
         layout.addWidget(self.selector)
@@ -68,7 +70,8 @@ class MotorOverlay(W.QFrame):
 
     def refresh(self):
         state = self.view.state
-        sample = next((sample for sample in state.motors if sample.joint == self.joint), None) if state else None
+        sample = next((item for item in state.motors
+                       if item.joint == self.joint and item.source == READING_SOURCE), None) if state else None
         status = motor_status(state, sample)
         temperature = motor_value(sample.temperature if sample else None, "°C", status)
         torque = motor_value(sample.torque if sample else None, "N·m", status)
@@ -83,7 +86,8 @@ class MotorOverlay(W.QFrame):
         self.move(max(8, self.view.width() - self.width() - 10), max(40, self.view.height() - self.height() - 34))
 
     def draw_markers(self, painter, frames, project, camera):
-        joints = [joint for joint in self.view.model.joints if joint.axis is not None]
+        shown = {name for name, _label in PROTOCOL_JOINTS}
+        joints = [joint for joint in self.view.model.joints if joint.name in shown]
         anchors = np.array([frames[joint.child][:3, 3] for joint in joints])
         screen = project(anchors)
         depth = anchors @ camera[:, 2]
@@ -94,7 +98,8 @@ class MotorOverlay(W.QFrame):
         font.setPointSizeF(8)
         painter.setFont(font)
         metrics = G.QFontMetricsF(font)
-        samples = {sample.joint: sample for sample in self.view.state.motors} if self.view.state else {}
+        samples = {sample.joint: sample for sample in self.view.state.motors
+                   if sample.source == READING_SOURCE} if self.view.state else {}
         ordered = sorted(range(len(joints)), key=lambda i: (joints[i].name == self.joint, depth[i]))
         for i in ordered:
             x, y = screen[i]
@@ -135,4 +140,6 @@ class MotorOverlay(W.QFrame):
             return
         name, distance = min(candidates, key=lambda item: item[1])
         if distance <= 18**2:
-            self.selector.setCurrentIndex(self.selector.findData(name))
+            index = self.selector.findData(name)
+            if index >= 0:
+                self.selector.setCurrentIndex(index)

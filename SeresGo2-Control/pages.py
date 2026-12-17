@@ -13,7 +13,10 @@ from motion_control import (
     PENDING_MODES, POSTURE_PRESETS, PRESETS, TURN_IN_PLACE, Scenario, Step,
     validate_runnable_step,
 )
-from sdk_transport import MAX_GO2_SPEED, SDKTransport
+from sdk_transport import ACROBATIC_MODES, MAX_GO2_SPEED, SDKTransport
+from seres_udp import (
+    INTERFACE_GAITS, INTERFACE_MODES, SeresUdpTransport, interface_fields, interface_step_error,
+)
 
 
 def heading(title, subtitle):
@@ -69,10 +72,10 @@ class Overview(W.QWidget):
         root = W.QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(12)
-        root.addLayout(heading("设备总览", "查看 Go2 的连接状态、姿态和关键读数。"))
+        root.addLayout(heading("设备总览", "查看连接状态、姿态和关键读数。"))
         summary = W.QHBoxLayout()
         self.metrics = []
-        for title in ("数据源", "地面速度", "最高电机温度", "电池电量"):
+        for title in ("数据源", "纵向速度", "最高电机温度", "电池电量"):
             panel, body = card("inset", spacing=4, margins=(10, 7, 10, 7))
             body.addWidget(text(title, "small"))
             value = text("—", "value")
@@ -94,11 +97,11 @@ class Overview(W.QWidget):
         layout.addLayout(controls(text("机器狗姿态", "section"), None, perspective, side))
         layout.addWidget(self.robot, 1)
         self.view_status = text("等待设备反馈", "muted")
-        layout.addLayout(controls(self.view_status, None, text("位置单位 m  ·  姿态单位 °", "small")))
+        layout.addLayout(controls(self.view_status, None, text("姿态单位 °  ·  速度单位 m/s", "small")))
 
         trace, layout = card(spacing=7)
         self.plot = SpeedPlot()
-        layout.addLayout(controls(text("速度趋势", "section"), None, text("m/s  ·  最近 30 s", "small")))
+        layout.addLayout(controls(text("速度趋势", "section"), None, text("纵向速度 m/s  ·  最近 30 s", "small")))
         layout.addWidget(self.plot, 1)
         self.panels = PanelSplit(
             C.Qt.Vertical, lambda height: round(height * 0.60),
@@ -113,20 +116,29 @@ class Overview(W.QWidget):
         ))
 
     def update_device(self, state, samples, now, transport=None):
-        real = isinstance(transport, SDKTransport)
-        battery, motors = transport.low_snapshot(now) if real else ((None,), state.motors if state else ())
-        soc = battery[0]
-        temperatures = [motor.temperature for motor in motors if motor.temperature is not None]
+        fields = interface_fields(state)
+        temperatures = [motor.temperature for motor in fields["motors"].values()
+                        if motor.temperature is not None] if fields else []
+        if isinstance(transport, SDKTransport) and state:
+            source = "赛力斯机器狗"
+        elif isinstance(transport, SeresUdpTransport) and not transport.closed:
+            source = "自研机器狗" if fields else "等待周期帧"
+        elif getattr(transport, "connected", False) and state:
+            source = "模拟设备"
+        else:
+            source = "已断开连接"
+        speed = "—" if fields is None or fields["vx"] is None else f"{fields['vx']:.2f} m/s"
+        peak = f"{max(temperatures):.1f} °C" if temperatures else "—"
+        soc = None if fields is None else fields["soc"]
         for label, value in zip(self.metrics, (
-            "SDK2 真机" if real and state else "已断开连接", f"{state.speed:.2f} m/s" if state else "—",
-            f"{max(temperatures):.1f} °C" if temperatures else "—", f"{soc:.0f}%" if soc is not None else "—",
+            source, speed, peak, f"{soc:.0f}%" if soc is not None else "—",
         )):
             label.setText(value)
         self.plot.set_samples(samples, now)
-        if state:
-            self.view_status.setText(f"{MODES.get(state.mode, state.mode)}   /   {state.motion}")
+        if fields and fields["action"]:
+            self.view_status.setText(f"{fields['action']}   /   {fields['phase'] or '—'}")
         else:
-            self.view_status.setText("设备反馈中断")
+            self.view_status.setText("等待周期帧")
 
     def apply_colors(self, colors):
         self.robot.set_colors(colors)
@@ -344,6 +356,10 @@ class ManualPage(W.QWidget):
 
     def refresh(self):
         runner = self.session.runner
+        if not getattr(self.session.transport, "provides_motion_feedback", False):
+            self.send.setEnabled(False)
+            self.hint.setText("没有运动状态反馈，不能把工况标成已运行。")
+            return
         active = runner.active
         real = isinstance(self.session.transport, SDKTransport)
         key = (active, real, real and self.session.transport.supports_sport)
@@ -396,8 +412,11 @@ class ManualPage(W.QWidget):
             return
         if selected in GO2_ACTIONS:
             self.send.setEnabled(self.session.can_start())
-            self.hint.setText("设备设置和查询的返回结果显示在执行记录中。" if selected in GO2_SETTING_ACTIONS
-                              else "单独下发，返回 SDK 应答。动作结束请核对设备状态并点击「停止运行」。")
+            if selected in ACROBATIC_MODES:
+                self.hint.setText("翻滚、倒立或前扑将单独执行。动作结束请核对设备状态并点击「停止运行」。")
+            else:
+                self.hint.setText("设备设置和查询的返回结果显示在执行记录中。" if selected in GO2_SETTING_ACTIONS
+                                  else "单独下发，返回 SDK 应答。动作结束请核对设备状态并点击「停止运行」。")
             return
         if timed:
             ready = self.session.can_start()
@@ -433,10 +452,11 @@ class TestsPage(W.QWidget):
         root = W.QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(12)
-        root.addLayout(heading("测试管理", "选择用例、编排步骤，再按当前设备能力执行。"))
+        root.addLayout(heading("测试管理", "步骤只使用 SD1 已确认的动作：直立保持、待机和八种行走。"))
 
         library, layout = card()
-        self.presets = combo({i: case.name for i, case in enumerate(PRESETS)})
+        self.cases = tuple(case for case in PRESETS if all(not interface_step_error(step) for step in case.steps))
+        self.presets = combo({i: case.name for i, case in enumerate(self.cases)})
         self.presets.setAccessibleName("预设工况")
         self.load_preset = action("载入预设", self._open_preset)
         self.new = action("新建", self._new_case)
@@ -475,7 +495,7 @@ class TestsPage(W.QWidget):
         form.addWidget(self.repeat)
         layout.addLayout(form)
         self.table = W.QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(("步骤", "运动模式", "步态", "速度 (m/s)", "持续 (s)"))
+        self.table.setHorizontalHeaderLabels(("步骤", "动作", "步态", "速度 (m/s)", "持续 (s)"))
         self.table.verticalHeader().hide()
         # Row heights follow the window scale. Qt's font-based minimum can retain the larger height on restore.
         self.table.verticalHeader().setMinimumSectionSize(1)
@@ -511,7 +531,7 @@ class TestsPage(W.QWidget):
         self.run = action("运行完整用例", self._run, "primary")
         layout.addLayout(controls(self.save, self.save_copy, None, self.run_step, self.run))
         root.addWidget(execution)
-        self.presets.setCurrentIndex(len(PRESETS) - 1)
+        self.presets.setCurrentIndex(self.cases.index(PRESETS[-1]))
         self._reload_saved()
         self._load(PRESETS[-1])
 
@@ -548,10 +568,11 @@ class TestsPage(W.QWidget):
                 index = W.QTableWidgetItem(str(i + 1))
                 index.setTextAlignment(C.Qt.AlignCenter)
                 self.table.setItem(i, 0, index)
-                mode, gait_field = combo({mode_key: label for mode_key, label in MODES.items()
-                                         if mode_key not in GO2_ACTIONS and mode_key not in PENDING_MODES}), combo({None: "—", **GAITS})
+                mode, gait_field = combo(dict(INTERFACE_MODES)), combo({None: "—", **INTERFACE_GAITS})
                 if mode.findData(key) < 0:
-                    mode.addItem(MODES[key], key)
+                    mode.addItem(MODES.get(key, key), key)
+                if gait not in (None, "straight") and gait_field.findData(gait) < 0:
+                    gait_field.addItem(GAITS.get(gait, gait), gait)
                 if sdk_args:
                     mode.setProperty("sdkMode", key)
                     mode.setProperty("sdkArgs", tuple(sdk_args[0]))
@@ -567,7 +588,7 @@ class TestsPage(W.QWidget):
                 gait_field.currentIndexChanged.connect(self.refresh)
                 rate.setToolTip("平移速度用 m/s，原地转向角速度用 rad/s。")
                 for col, (title, widget) in enumerate((
-                    ("运动模式", mode), ("步态", gait_field), ("速度", rate),
+                    ("动作", mode), ("步态", gait_field), ("速度", rate),
                     ("持续时间", integer(1, 600, duration)),
                 ), 1):
                     widget.setAccessibleName(f"第 {i + 1} 步{title}")
@@ -622,7 +643,7 @@ class TestsPage(W.QWidget):
 
     def _open_preset(self):
         if self.can_discard():
-            self._load(PRESETS[self.presets.currentData()])
+            self._load(self.cases[self.presets.currentData()])
 
     def _open_saved(self):
         name = self.saved.currentText()
@@ -718,7 +739,9 @@ class TestsPage(W.QWidget):
         for i, row in enumerate(rows, 1):
             try:
                 step = Step(*row)
-                validate_runnable_step(self.session.transport, step)
+                error = interface_step_error(step)
+                if error:
+                    raise ValueError(error)
                 if not self.session.runner.can_sequence(step):
                     raise ValueError("此动作仅提供 SDK 应答，请在控制页单独发送。")
             except ValueError as exc:
@@ -765,6 +788,8 @@ class TestsPage(W.QWidget):
             hint = "急停锁定中。确认停止后，在顶部解除急停。"
         elif incompatibility:
             hint = incompatibility
+        elif not getattr(self.session.transport, "provides_motion_feedback", False):
+            hint = "没有运动状态反馈，不能把工况标成已运行。"
         elif not name_ready:
             hint = "请输入用例名称"
         elif ready:

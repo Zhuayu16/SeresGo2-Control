@@ -8,9 +8,9 @@ from qtpy import QtWidgets as W
 from motion_control import GAITS, GO2_ACTIONS, MODES, MOTOR_NAMES, PRESETS
 
 LABELS = dict(line.split("|", 1) for line in """
-赛力斯 Go2 · 四足机器狗能量管理平台|SERES Go2 Test Platform
+赛力斯 · 四足机器狗能量管理平台|SERES Quadruped Test Platform
 四足机器狗测试控制台|Robot Test Console
-GO2  /  测试与采集|GO2 / Test and Acquisition
+赛力斯  /  测试与采集|SERES / Test and Acquisition
 设备总览|Overview
 实时遥测|Telemetry
 机器狗控制|Robot Control
@@ -35,7 +35,12 @@ GO2  /  测试与采集|GO2 / Test and Acquisition
 尚未运行|No run
 尚未运行用例|No test running
 实时速度  m/s|Speed  m/s
+纵向速度  m/s|Forward speed  m/s
 姿态 R/P/Y · °|Attitude R/P/Y · °
+动作|Action
+阶段|Phase
+速度 vx / vy / vyaw|Velocity vx / vy / vyaw
+故障|Fault
 位置 X/Y/Z · m|Position X/Y/Z · m
 运动模式|Mode
 运动状态|Motion
@@ -62,20 +67,26 @@ GO2  /  测试与采集|GO2 / Test and Acquisition
 手动运行中|Manual run
 急停锁定|E-stop active
 模拟设备|Simulator
+自研机器狗|SERES robot
+赛力斯机器狗|SERES robot
+等待周期帧|Waiting for status
 模拟数据|Simulated
 真机|Robot
-SDK2 真机|SDK2 robot
-查看 Go2 的连接状态、姿态和关键读数。|View Go2 connectivity, pose, and readings.
+查看连接状态、姿态和关键读数。|View connectivity, pose, and readings.
 数据源|Source
 地面速度|Ground Speed
+纵向速度|Forward Speed
+侧向速度|Lateral Speed
 最高电机温度|Peak Motor Temp.
 电池电量|Battery Charge
 机器狗姿态|Robot Pose
 透视|Perspective
 侧视|Side
 位置单位 m  ·  姿态单位 °|Position in m · angles in °
+姿态单位 °  ·  速度单位 m/s|Attitude in ° · speed in m/s
 速度趋势|Speed Trend
 m/s  ·  最近 30 s|m/s · last 30 s
+纵向速度 m/s  ·  最近 30 s|Forward speed m/s · last 30 s
 进入机器狗控制|Robot Control
 打开测试管理|Open Tests
 设备反馈中断|Feedback lost
@@ -101,7 +112,7 @@ SDK 已应答|SDK Accepted
 等待现场确认|Awaiting on-site confirmation
 设备设置和查询的返回结果显示在执行记录中。|See the execution log for settings and query results.
 平移速度用 m/s，原地转向角速度用 rad/s。|Use m/s for translation and rad/s for pivots.
-此动作通过 Go2 SDK2 执行，请连接并授权真机。|Connect and authorize a Go2 robot to run this SDK2 action.
+此动作需连接并授权真机后执行。|Connect and authorize the robot before running this action.
 单独下发，返回 SDK 应答。动作结束请核对设备状态并点击「停止运行」。|Send as a single action. After verifying the robot on site, press Stop.
 当前桥接不支持此动作，请更新 Linux 桥接程序。|Update the Linux bridge to enable this action.
 慢走直行|Walk Forward
@@ -118,6 +129,7 @@ SDK 已应答|SDK Accepted
 收到状态反馈后确认切换。使用上方「停止运行」结束行走。|Wait for feedback to confirm the motion. Use Stop to end walking.
 限时运行，时间结束后等待设备确认停止。|The app waits for stop confirmation after the timer ends.
 设备静止且反馈正常后，可以开始限时测试。|Start when the robot is stationary and feedback is healthy.
+没有运动状态反馈，不能把工况标成已运行。|Motion cannot be marked running without status feedback.
 保持所选姿态。到时等待停止反馈。|Hold the selected pose until the timer ends.
 无平移|In place
 目标速度|Target speed
@@ -125,12 +137,13 @@ SDK 已应答|SDK Accepted
 停止状态未确认。设备在线后可点击「重试停止」。|Stop unconfirmed. Retry when the robot comes online.
 软件急停锁定中。确认停止后，在顶部解除急停。|E-stop is active. Reset it after confirming the robot has stopped.
 在「设备连接」中确认双路 DDS 反馈并授权运动控制。|Check both DDS streams and authorize control in Connections.
-该工况可在模拟模式运行。当前 SDK2 桥接支持站立和低速直行。|Available in simulation. The current bridge supports standing, slow forward motion, and damping on updated gateways.
+该工况可在模拟模式运行。当前网关支持站立和低速直行。|Available in simulation. The current gateway supports standing, slow forward motion, and damping on updated gateways.
 阻尼会解除主动站立支撑，请先确认设备静止并留足空间。|Damping releases active standing support. Check that the robot is stationary and clear of obstacles.
 当前桥接不支持阻尼，请更新 Linux 桥接程序。|Update the Linux bridge to enable damping.
 请先确认设备静止，再发送阻尼指令。|Confirm the robot is stationary before sending damping.
 待赛力斯确认爬楼指令、适用楼梯及完成反馈。|Stair command, compatible stairs, and completion feedback await confirmation.
 选择用例、编排步骤，再按当前设备能力执行。|Choose a test, edit its steps, and run it when compatible.
+步骤只使用 SD1 已确认的动作：直立保持、待机和八种行走。|Steps use only confirmed SD1 actions: hold stand, idle, and eight walk actions.
 1  选择用例|1  Choose Test
 2  编排步骤|2  Edit Steps
 3  保存与运行|3  Save and Run
@@ -163,6 +176,7 @@ SDK 已应答|SDK Accepted
 急停锁定中。确认停止后，在顶部解除急停。|E-stop is active. Reset it after confirming the robot has stopped.
 待联调|Integration pending
 查看运动状态、供电、惯性测量和各关节反馈。|View motion, power, IMU, and joint telemetry.
+查看 SD1 动作、速度、姿态、电源和关节帧。|View the SD1 action, speed, attitude, power, and joint frames.
 关节电机|Joint Motors
 机体高度|Body Height
 横滚 / 俯仰 / 偏航（°）|Roll / Pitch / Yaw (°)
@@ -181,20 +195,29 @@ SDK 已应答|SDK Accepted
 角度 rad|Angle rad
 角速度 rad/s|Rate rad/s
 lost 原始值|Raw Lost Count
-SDK2 真机温度的测点类型未标注。扭矩为估算值 tau_est。|SDK2 does not specify the temperature sensor location. Torque is estimated.
-配置 Go2 SDK2 网关、温度仪和项目 UDP 数据流。|Configure the SDK2 gateway, temperature meter, and UDP stream.
+电机温度测点类型未标注。扭矩为估算值。|The temperature sensor location is not specified. Torque is estimated.
+配置机器狗网关、温度仪和 UDP。|Configure the robot gateway, temperature meter, and UDP link.
 当前使用模拟设备|Simulator connected
 Linux 网关 SSH|Linux Gateway SSH
 桥接程序路径|Bridge Path
-Go2 数据网卡|Go2 Interface
+数据网卡|Network Interface
 本次连接允许申请运动控制|Allow authorization for this connection
 连接 / 重连|Connect / Reconnect
 返回模拟|Use Simulator
 诊断日志|Diagnostics
 授权本次会话运动控制|Authorize Motion
 解除运动授权|Revoke Authorization
+授权翻滚、倒立与前扑|Authorize Flips and Handstand
+解除翻滚授权|Revoke Flip Authorization
 默认只读。授权后支持站立、低速直行和停止，新版桥接支持阻尼。|Read-only by default. Authorized control supports standing, slow forward motion and stop. Damping requires the updated bridge.
-默认只读。授权后按桥接版本启用 Go2 动作。SDK 应答与设备反馈分别显示。|Read-only by default. Authorized actions depend on the bridge version. SDK replies and robot feedback are shown separately.
+默认只读。行走和常规动作使用本次会话授权。翻滚、倒立和前扑需要另一次授权。|Read-only by default. Walking and ordinary actions use the session authorization. Flips, handstands and pounces need a separate authorization.
+翻滚、倒立和前扑需在「设备连接」单独授权。|Authorize flips, handstands and pounces separately on the Connections page.
+翻滚、倒立或前扑将单独执行。动作结束请核对设备状态并点击「停止运行」。|Flips, handstands and pounces are sent separately. After checking the robot, press Stop.
+请先授权本次会话的行走控制。|Authorize walking for this session first.
+请先完成停止确认。|Confirm the stop first.
+确认周围空间足够完成翻滚、倒立或前扑，且现场可以急停。是否单独授权？|Confirm there is room for a flip, handstand or pounce, and that someone on site can stop the robot. Authorize this separately?
+控制已授权 · 翻滚已授权|Motion and flips authorized
+正在确认桥接停止…|Confirming bridge stop…
 UT3200 · 串口温度采集|UT3200 Serial Temperature
 串口|Serial Port
 例如 COM4|e.g. COM4
@@ -203,13 +226,40 @@ UT3200 · 串口温度采集|UT3200 Serial Temperature
 按项目配置启动 K 型热电偶采样|Start type K thermocouple sampling
 未连接 · 通道按项目配置显示|Disconnected · showing configured channels
 启用通道|Enabled Channel
-项目自定义 UDP 数据|Custom UDP Stream
-监听地址|Bind Address
-开始监听|Start Listening
-停止监听|Stop Listening
-未监听 · 收到的字段按报文顺序显示|Not listening · fields are shown in packet order
+赛力斯自研机器狗 · UDP|SERES Robot UDP
+机器狗地址|Robot Address
+例如 192.168.1.50|e.g. 192.168.1.50
+指令端口|Command Port
+监听端口|Listen Port
+连接自研机器狗|Connect SERES Dog
+重新连接|Reconnect
+行走、站立和停止走 SD1。状态收在本机 8090，指令发往机器狗 8091。热管理仍用 8080。|Stand, walk and stop use SD1. Status arrives on local port 8090 and commands go to the robot on 8091. Thermal monitoring still uses 8080.
+未连接 · 授权后才能下发动作|Disconnected · authorize before sending motion
+自研机器狗 UDP 已断开 · 请查看运行日志|SERES UDP closed · see Logs
+链路中断 · 已发送停止|Link lost · stop sent
+SD1 在线|SD1 online
+正在等待 SD1 周期帧|Waiting for an SD1 status frame
+已断开 · 请查看运行日志|Closed · see Logs
+关节数据来自 SD1 的 J 帧。未收到的测点保持空白。|Joint values come from SD1 J frames. Missing joints stay blank.
+关节温度、扭矩、电流、角度和角速度按 SD1 关节帧显示。未收到的测点保持空白。|Joint temperature, torque, current, angle, and rate come from SD1 joint frames. Missing samples stay blank.
+等待 SD1 周期帧|Waiting for an SD1 status frame
+电量 / 电压 / 电流|Charge / Voltage / Current
+已完成|Completed
+失败|Failed
+直立保持|Hold stand
+常速直行|Cruise
+慢速直行|Slow walk
+快速直行|Fast walk
+行进左转|Turn left
+行进右转|Turn right
+原地左转|Pivot left
+原地右转|Pivot right
+上楼梯|Stairs up
+下楼梯|Stairs down
+最近 30 秒的纵向速度|Forward speed, last 30 s
+正在确认机器狗停止…|Confirming robot stop…
 桥接已断开 · 请查看运行日志|Bridge disconnected · see Logs
-正在建立 SSH / SDK2 桥接|Connecting to SSH / SDK2 bridge
+正在建立网关连接|Connecting to the gateway
 监测中|Monitor only
 控制已授权|Motion authorized
 等待|Waiting
@@ -234,8 +284,7 @@ UT3200 · 串口温度采集|UT3200 Serial Temperature
 类别|Category
 事件详情|Event Details
 已断开连接|Disconnected
-Go2 真机 · SDK2|Go2 · SDK2
-真机 · SDK2|Robot · SDK2
+真机 · SDK2|Robot gateway
 运动 DDS|Motion DDS
 低层 DDS|Low-level DDS
 等待有效运动反馈|Waiting for valid motion feedback
@@ -268,7 +317,8 @@ Go2 真机 · SDK2|Go2 · SDK2
 请先停止当前设备。|Stop the current device first.
 请先停止当前运行。|Stop the current run first.
 当前桥接支持直立、低速直行和阻尼（需新版桥接）。|The bridge supports standing, slow forward motion, and damping with the updated bridge.
-Go2 模型加载失败 · 悬停查看原因|Go2 model unavailable · hover for details
+模型加载失败 · 悬停查看原因|Model unavailable · hover for details
+机器狗模型|Robot model
 原始网格|Original mesh
 兼容预览|Compatibility view
 点击关节查看电机 · 拖动旋转|Select a joint · drag to rotate
@@ -311,9 +361,6 @@ def display(value, language):
         return LABELS[value]
     if " · 待联调" in value:
         return display(value.removesuffix(" · 待联调"), language) + " · Integration pending"
-    if value.startswith("Go2 SDK2 ") and " 尚未接入" in value:
-        api = value.split()[2]
-        return f"Go2 SDK2 {api} is pending integration. Verify model, firmware and motion feedback."
     if value.startswith("目标速度 "):
         return value.replace("目标速度 ", "Target speed ", 1).replace("。到时等待停止反馈。", ". Stop confirmation follows the timer.")
     match = re.fullmatch(r"(\d+) 步 × (\d+) 轮 · 净运行 (\d+) s", value)

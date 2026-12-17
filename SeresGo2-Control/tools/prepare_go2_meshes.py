@@ -1,4 +1,4 @@
-"""Convert Unitree's seven Z-up DAE meshes to a compact Qt preview asset."""
+"""Convert the seven Z-up DAE meshes to a compact Qt preview asset."""
 
 import argparse
 from pathlib import Path
