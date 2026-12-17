@@ -1,108 +1,71 @@
 <h1 align="center">SERES Go2 四足机器狗测试控制台</h1>
 
-<p align="center">赛力斯四足机器狗的 Windows 上位机，集成三维预览、运动控制、工况编排、热管理监控和运行日志。</p>
-
+<p align="center">面向四足机器狗运动测试与热管理的 Windows 上位机</p>
 <p align="center">
-  <a href="#快速开始">快速开始</a> ·
-  <a href="#界面与操作">界面与操作</a> ·
-  <a href="#真机接入">真机接入</a> ·
-  <a href="#开发与打包">开发与打包</a>
+  <a href="https://github.com/Zhuayu16/SeresGo2-Control/releases/latest">下载 Windows EXE</a> ·
+  <a href="#快速上手">快速上手</a> ·
+  <a href="#设备接入">设备接入</a> ·
+  <a href="#源码运行与构建">源码与构建</a>
 </p>
 
-![SERES Go2 设备总览，显示可旋转的 URDF 模型、关节温度和扭矩、速度趋势及工况执行记录](docs/images/console-overview.png)
+![设备总览中的 Go2 三维模型、关节数据与运行趋势](docs/images/console-overview.png)
 
-<p align="center"><sub>设备总览 · 本地模拟行走实录，截图读数来自模拟器。</sub></p>
+<p align="center"><sub>设备总览 · 模拟设备画面</sub></p>
 
-## 快速开始
+## 快速上手
 
-首次使用可在 Windows PowerShell 中克隆项目并运行。运行环境为 Python 3.10 或以上版本，默认使用本地模拟设备。
+在 [GitHub Releases](https://github.com/Zhuayu16/SeresGo2-Control/releases/latest) 下载 `SeresGo2-Control.exe`，在 Windows x64 上双击运行。单文件版包含 Python 运行时和热管理页面所需依赖。
+
+1. 软件默认进入模拟连接。打开「设备总览」，拖动三维视图旋转模型，点击关节查看温度和扭矩。
+2. 展开「机器狗控制」→「测试管理」，载入「直立 → 行走 → 待机」预设，点击「运行完整用例」。
+3. 在右侧查看步骤、执行反馈和停止确认。「运行日志」支持筛选与 CSV 导出。
+
+<details>
+<summary>查看测试管理界面</summary>
+
+![测试管理中的工况步骤与执行记录](docs/images/test-management.png)
+
+</details>
+
+## 工作区
+
+| 页面 | 用途 |
+| --- | --- |
+| 设备总览 · 实时遥测 | 三维姿态、运动状态、电池、IMU、关节温度与估算扭矩 |
+| 机器狗控制 | 单步动作、测试用例、连接配置和运行日志 |
+| 热管理监控 | 机器狗 UDP、UT3200 串口测温、PRE203 热成像、趋势曲线与 CSV |
+
+用例、日志数据库和热管理 CSV 保存在当前用户的应用数据目录。使用「运行日志」可追溯指令、反馈和连接异常。
+
+## 设备接入
+
+| 通道 | 配置与用途 |
+| --- | --- |
+| 赛力斯 SD1 | 在「设备连接」填写机器狗地址。本机 UDP `8090` 接收周期状态，机器狗 UDP `8091` 接收直立、直行和停止指令。 |
+| Go2 网关 | 通过 SSH 连接 Linux 网关，由桥接程序访问 Unitree SDK2。填写网关地址、桥接路径和设备网卡。 |
+| 热管理 UDP | 本机 UDP `8080` 接收左前髋绕组温度、壳温和电流，字段配置见 [signals_config.json](SeresGo2-Control/saidog/signals_config.json)。 |
+| UT3200 与 PRE203 | 温度仪通过串口连接。热像仪在「热管理监控」→「IRCam 设置」填写 RTSP 地址。连接等待可取消，采集和 CSV 可分别启停。 |
+
+真机连接后先核对遥测和静止状态，再授权当前会话的运动控制。网关构建、状态确认和温度采集配置见[项目技术说明](SeresGo2-Control/README.md)。热管理界面参考 [SaiDog](https://github.com/ZAGERTECH/SaiDog)。
+
+## 源码运行与构建
+
+在 Windows PowerShell 中从仓库根目录执行以下命令。当前发布构建使用 Python 3.12 x64。
 
 ```powershell
-git clone https://github.com/Zhuayu16/SeresGo2-Control.git
-Set-Location .\SeresGo2-Control
 python -m pip install -r .\SeresGo2-Control\requirements.txt
 $env:QT_API = 'pyside6'
 python .\SeresGo2-Control\start.py
 ```
 
-热管理监控使用 PySide6 环境。已有 Conda 环境包含 PyQt5、QtPy 和 NumPy 时，可将 `QT_API` 设为 `pyqt5` 使用运动控制和遥测功能。
-
-启动后展开「机器狗控制」，进入「测试管理」。选择「直立 → 行走 → 待机」，点击「载入预设」和「运行完整用例」。右侧显示当前步次、进度以及指令与反馈记录。也可进入「运动控制」单独选择工况，点击「发送指令」。
-
-## 界面与操作
-
-| 页面 | 主要用途 |
-| --- | --- |
-| **设备总览** | 旋转、滚转或缩放 Go2 URDF 模型，查看最近 30 秒的速度趋势。点击关节可读取电机温度、扭矩及可用的电流信息。 |
-| **实时遥测** | 查看机器人运动状态、位置、姿态、IMU、足端力原始值、电池数据和 12 路关节反馈。 |
-| **机器狗控制 / 运动控制** | 选择方向、步态、姿态或阻尼工况。真机根据桥接能力提供交互动作和设备设置。 |
-| **机器狗控制 / 测试管理** | 编排多步骤用例，设置运动模式、步态、速度、持续时间和循环次数。支持保存、试跑单步和运行完整用例。 |
-| **机器狗控制 / 设备连接** | 设置机器狗网关、UT3200 温度仪或 UDP 监听。 |
-| **机器狗控制 / 运行日志** | 按来源和类别查看连接、指令、反馈和异常，支持筛选与导出 CSV。右侧执行记录按本次会话展示。 |
-| **热管理监控** | 独立启停机器狗 UDP、UT3200 和 PRE203 热像仪采集，查看曲线和视频，保存 CSV。 |
-
-工具栏可切换中文／English 与深浅主题。软件急停会锁定本次会话的运动操作，并请求设备停止。
-
-在热管理监控中，UT3200 和热像仪可在等待连接时取消。单台设备连接失败后，其他采集和存储操作仍可继续。 [热管理设备配置](SeresGo2-Control/README.md#热管理设备)
-
-<details>
-<summary>查看测试管理界面</summary>
-
-![低中高速阶梯预设的工况步骤、实时进度与执行记录](docs/images/test-management.png)
-
-上图为模拟器运行「低中高速阶梯」预设。可确认的步骤收到匹配状态后开始计时，并在结束时等待停止反馈。
-
-</details>
-
-## 真机接入
-
-```text
-Windows 控制台 ── SSH ── Linux 桥接 ── 赛力斯机器狗
-      ├── Windows 串口 ── UT3200 温度仪
-      └── UDP 8090/8091 ◀──▶ 赛力斯自研机器狗 SD1
-```
-
-1. 在与机器狗同网的 Linux 网关上构建 `seres_go2_bridge`。 [桥接构建步骤](SeresGo2-Control/README.md#go2-真机接入)
-2. 在「设备连接」填写 SSH 地址、桥接程序绝对路径和 Go2 数据网卡。先使用只读连接，确认运动和低层 DDS 均在线。
-3. 现场准备好后，再申请本次会话运动授权。首次联调按站立、停止、短时低速直行的顺序核对指令与实体反馈。
-
-| 数据来源 | 当前读取范围 |
-| --- | --- |
-| `rt/sportmodestate` | 运动模式、步态、错误码、位置、速度、姿态、IMU 和足端力原始值 |
-| `rt/lowstate` | 电量、母线电压和电流、12 路关节角度、角速度、电机温度、估算扭矩 `tau_est` |
-| UT3200 | 通过 Windows 串口读取配置启用的测温通道，默认 CH1–CH4 |
-| 自研机器狗 UDP | SD1 报文。本机 8090 收状态，机器狗 8091 收直立、直行和停止指令 |
-
-SDK 应答和动作确认在界面及日志中分别记录。具备对应反馈的工况由 DDS 状态确认，仅有应答的动作交由现场核对。Linux 桥接部署、真机动作及 UT3200 实机采集需按目标设备验收。
-
-## 开发与打包
-
-| 源码入口 | 职责 |
-| --- | --- |
-| [start.py](SeresGo2-Control/start.py) | 启动窗口、连接各页面、管理设备会话 |
-| [motion_control.py](SeresGo2-Control/motion_control.py) | 定义工况、测试用例、反馈状态和执行器 |
-| [sdk_transport.py](SeresGo2-Control/sdk_transport.py) · [bridge](SeresGo2-Control/bridge) | Windows 至 Linux 网关的通讯 |
-| [project_inputs.py](SeresGo2-Control/project_inputs.py) | UT3200 串口及项目 UDP 采集 |
-| [interface_example.py](SeresGo2-Control/interface_example.py) | 可复用的本地模拟流程与只读遥测示例 |
-
-**验证源码**。在仓库根目录按当前环境选择 Qt 绑定，再运行以下命令。测试覆盖工况执行、界面、桥接协议与日志。
+运行回归测试和构建单文件 EXE。
 
 ```powershell
-python .\SeresGo2-Control\interface_example.py simulate
 Push-Location .\SeresGo2-Control
 python -B -m unittest discover -s tests -v
 Pop-Location
-```
-
-**生成 Windows EXE**。现有 PyQt5 打包配置适用于运动控制和遥测。热管理监控可通过上文的 PySide6 源码入口运行。在 Windows x64 Python 环境中执行以下命令生成 `dist\SeresGo2-Control.exe`。 [PyInstaller 构建配置](SeresGo2-Control/SeresGo2-Control.spec)
-
-```powershell
-python -m pip install PyQt5 QtPy NumPy Pillow PyInstaller
+python -m pip install PyInstaller Pillow
 python -m PyInstaller --noconfirm .\SeresGo2-Control\SeresGo2-Control.spec
 ```
 
-用例和运行日志存放在当前用户的应用数据目录。具体的视角操作、通道配置和真机连接方式见应用手册。[部署与操作手册](SeresGo2-Control/README.md)
-
-## 第三方资源
-
-模型网格与通信库沿用各自的上游许可。赛力斯标识用于项目界面展示。 [模型网格许可](SeresGo2-Control/assets/go2/LICENSE)
+构建产物位于 `dist\SeresGo2-Control.exe`。网格沿用[上游许可](SeresGo2-Control/assets/go2/LICENSE)。
